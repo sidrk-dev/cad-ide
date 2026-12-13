@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>CAD IDE — Agentic 3D CAD Workspace</title>
+  <script>
+    (function () {
+      try {
+        var stored = localStorage.getItem('color-scheme');
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (stored === 'light' || stored === 'dark') {
+          if (meta) meta.setAttribute('content', stored);
+          document.documentElement.setAttribute('data-theme', stored);
+        } else {
+          if (meta) meta.setAttribute('content', 'light dark');
+          document.documentElement.removeAttribute('data-theme');
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="app">
+    <!-- Editorial Chrome Header -->
+    <header id="topbar">
+      <div class="topbar-group brand-group">
+        <button id="btn-toggle-left" class="chrome-icon-btn" title="Toggle parts panel ([)" aria-label="Toggle parts panel">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+            <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5"/>
+            <line x1="6" y1="2.25" x2="6" y2="13.75"/>
+          </svg>
+        </button>
+
+        <div class="brand-lockup" title="CAD IDE — IDE for AI-driven agentic CAD">
+          <svg class="brand-mark" viewBox="0 0 18 18" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">
+            <polygon points="9,1.75 15.75,5.5 15.75,12.5 9,16.25 2.25,12.5 2.25,5.5"/>
+            <polyline points="2.25,5.5 9,9.25 15.75,5.5"/>
+            <line x1="9" y1="9.25" x2="9" y2="16.25"/>
+          </svg>
+          <span class="brand-name">CAD IDE</span>
+        </div>
+
+        <span class="topbar-sep" aria-hidden="true"></span>
+
+        <div class="model-picker">
+          <select id="model-select" title="Switch CAD model or revision" aria-label="Select CAD model"></select>
+          <button id="btn-open-path" class="chrome-btn" title="Open any local CAD folder or STEP/STL/OBJ/GLB file">open…</button>
+          <button id="btn-refresh-models" class="chrome-icon-btn" title="Rescan workspace for new models" aria-label="Rescan workspace">
+            <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67"/>
+              <polyline points="13.5 2.5 13.5 5.5 10.5 5.5"/>
+            </svg>
+          </button>
+        </div>
+
+        <div id="live-pill" class="live-pill connecting" title="Realtime file watcher status">
+          <span class="live-dot"></span>
+          <span id="live-text">connecting</span>
+        </div>
+      </div>
+
+      <div class="topbar-group view-group">
+        <div class="segmented" title="Camera view presets">
+          <button class="seg-btn" data-cam="iso">iso</button>
+          <button class="seg-btn" data-cam="front">front</button>
+          <button class="seg-btn" data-cam="right">right</button>
+          <button class="seg-btn" data-cam="top">top</button>
+          <button class="seg-btn" data-cam="fit" title="Fit all (Shift+F)">fit</button>
+        </div>
+
+        <button id="btn-proj" class="chrome-btn" title="Toggle Perspective / Orthographic (O)">persp</button>
+        <button id="btn-up-axis" class="chrome-btn" title="Toggle Z-Up / Y-Up">z-up</button>
+
+        <div class="segmented" id="render-mode-group" title="Viewport shading mode">
+          <button class="seg-btn active" data-mode="shaded">shaded</button>
+          <button class="seg-btn" data-mode="edges">edges</button>
+          <button class="seg-btn" data-mode="xray">x-ray</button>
+          <button class="seg-btn" data-mode="wire">wire</button>
+        </div>
+      </div>
+
+      <div class="topbar-group tool-group">
+        <button id="btn-tool-section" class="chrome-btn" title="Section Cutaway (X)">
+          <span class="dot-ind" id="dot-section"></span>
+          <span>section</span>
+        </button>
+
+        <button id="btn-tool-measure" class="chrome-btn" title="Measure distance between two points (M)">
+          <span>measure</span>
+        </button>
+
+        <button id="btn-toggle-fasteners" class="chrome-btn" aria-pressed="true" title="Show / hide all screws & nuts (B)">
+          <span>fasteners</span>
+          <span id="fasteners-count-badge" class="pill-count accent hidden">0</span>
+        </button>
+
+        <button id="btn-highlight-changed" class="chrome-btn" title="Highlight changed parts, ghost unchanged (C)">
+          <span class="dot-ind" id="dot-changed"></span>
+          <span>changes</span>
+          <span id="changed-count-badge" class="pill-count warn hidden">0</span>
+        </button>
+
+        <button id="btn-before-ghost" class="chrome-btn" title="Overlay previous / Git HEAD geometry as ghost (D)">
+          <span>before</span>
+        </button>
+
+        <span class="topbar-sep" aria-hidden="true"></span>
+
+        <button id="btn-screenshot" class="chrome-icon-btn" title="Save clean PNG snapshot of viewport" aria-label="Save PNG snapshot">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 5.25A1.25 1.25 0 0 1 3.25 4h1.6l.9-1.5h4.5l.9 1.5h1.6A1.25 1.25 0 0 1 14 5.25v7.5A1.25 1.25 0 0 1 12.75 14H3.25A1.25 1.25 0 0 1 2 12.75v-7.5Z"/>
+            <circle cx="8" cy="8.75" r="2.5"/>
+          </svg>
+        </button>
+
+        <button id="btn-theme-toggle" class="chrome-btn theme-btn" title="Toggle light / dark theme" aria-label="Toggle color theme">
+          <svg id="icon-sun" class="hidden" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <circle cx="8" cy="8" r="3"/>
+            <path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.05 1.05M11.55 11.55l1.05 1.05M12.6 3.4l-1.05 1.05M4.45 11.55L3.4 12.6"/>
+          </svg>
+          <svg id="icon-moon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M13.2 9.8A5.5 5.5 0 1 1 6.2 2.8a4.3 4.3 0 0 0 7 7Z"/>
+          </svg>
+          <span id="theme-label">dark</span>
+        </button>
+
+        <button id="btn-help" class="chrome-icon-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+
+        <button id="btn-toggle-right" class="chrome-icon-btn" title="Toggle inspector panel (])" aria-label="Toggle inspector panel">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4">
+            <rect x="1.75" y="2.25" width="12.5" height="11.5" rx="1.5"/>
+            <line x1="10" y1="2.25" x2="10" y2="13.75"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Workspace -->
+    <div id="workspace">
+      <!-- Left Panel: Parts Tree & Change Feed -->
+      <aside id="left-panel" class="panel">
+        <div class="panel-tabs">
+          <button class="panel-tab active" data-left-tab="parts">Parts <span id="tab-parts-count" class="tab-badge">0</span></button>
+          <button class="panel-tab" data-left-tab="changes">Activity <span id="tab-changes-count" class="tab-badge warn hidden">0</span></button>
+        </div>
+
+        <!-- Parts Tab -->
+        <div id="left-tab-parts" class="panel-body active">
+          <div class="search-row">
+            <input id="part-search" type="text" placeholder="Filter parts or groups… (/)" autocomplete="off" />
+            <button id="btn-clear-search" class="chrome-icon-btn small hidden" title="Clear search">×</button>
+          </div>
+
+          <div class="filter-row">
+            <button class="chip active" data-filter="all">all</button>
+            <button class="chip" data-filter="changed">changed</button>
+            <button class="chip" data-filter="printable">stl</button>
+            <button class="chip" data-filter="fasteners">fasteners</button>
+            <button class="chip" data-filter="selected">selected</button>
+            <button id="btn-flat-toggle" class="chip right-chip" title="Toggle grouped / flat list">grouped</button>
+          </div>
+
+          <div class="quick-bar">
+            <button id="btn-show-all" class="mini-btn" title="Show all parts (A)">show all</button>
+            <button id="btn-hide-others" class="mini-btn" title="Isolate selected (I)">isolate</button>
+            <div class="explode-inline" title="Explode assembly outward from center">
+              <span>explode</span>
+              <input id="explode-slider" type="range" min="0" max="100" value="0" />
+              <span id="explode-val">0%</span>
+            </div>
+          </div>
+
+          <div id="parts-tree" class="scroll-list"></div>
+        </div>
+
+        <!-- Activity / Changes Tab -->
+        <div id="left-tab-changes" class="panel-body">
+          <div class="changes-toolbar">
+            <button id="btn-mark-baseline" class="mini-btn" title="Reset live session diff markers">mark baseline</button>
+            <button id="btn-focus-changed" class="mini-btn" title="Focus camera on all changed parts">focus changed</button>
+          </div>
+          <div class="changes-section-title">Modified in Git (vs HEAD)</div>
+          <div id="git-changes-list" class="changes-list"></div>
+          <div class="changes-section-title">Live Session Updates</div>
+          <div id="live-changes-list" class="changes-list scroll-list"></div>
+        </div>
+      </aside>
+
+      <!-- 3D Viewport -->
+      <main id="viewport-wrap">
+        <canvas id="canvas3d"></canvas>
+
+        <!-- Loading progress bar -->
+        <div id="load-bar" class="hidden">
+          <div id="load-bar-fill"></div>
+          <div id="load-bar-label">Loading meshes…</div>
+        </div>
+
+        <!-- Empty Workspace Welcome Card -->
+        <div id="empty-workspace" class="hidden">
+          <div class="welcome-card">
+            <div class="welcome-eyebrow">CAD IDE Workspace</div>
+            <div class="welcome-title">No 3D CAD models found yet</div>
+            <p class="welcome-body">Drop <code>.stl</code>, <code>.obj</code>, <code>.glb</code>, <code>.gltf</code>, <code>.ply</code>, or <code>.3mf</code> files right onto this canvas — or open any local CAD directory or <code>.step</code> assembly file to watch it in realtime.</p>
+            <div class="welcome-actions">
+              <button id="btn-welcome-open" class="primary-btn">Open Folder or File…</button>
+              <button id="btn-welcome-rescan" class="chrome-btn">Rescan Workspace</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Hover Pill -->
+        <div id="hover-pill" class="hidden">
+          <span class="hover-swatch" id="hover-swatch"></span>
+          <span class="hover-name" id="hover-name"></span>
+          <span class="hover-group" id="hover-group"></span>
+          <span class="hover-badge hidden" id="hover-badge"></span>
+        </div>
+
+        <!-- Live Update Toast -->
+        <div id="toast" class="hidden" role="status" aria-live="polite">
+          <span id="toast-msg"></span>
+          <button id="toast-action" class="mini-btn hidden"></button>
+        </div>
+
+        <!-- Measurement HUD -->
+        <div id="measure-hud" class="hidden">
+          <div class="measure-title">measure mode <span class="hint">click 2 points · esc to exit</span></div>
+          <div id="measure-readout">Click first point on any part…</div>
+          <div class="measure-actions">
+            <button id="btn-measure-copy" class="mini-btn hidden">copy</button>
+            <button id="btn-measure-clear" class="mini-btn">clear</button>
+            <button id="btn-measure-exit" class="mini-btn">done</button>
+          </div>
+        </div>
+
+        <!-- Active Section Pill -->
+        <div id="section-hud" class="hidden">
+          <span id="section-hud-text"></span>
+          <button id="btn-section-hud-clear" class="mini-btn">clear</button>
+        </div>
+
+        <!-- Interactive Clickable Axis Triad -->
+        <canvas id="triad-canvas" width="104" height="104" title="Click X, Y, or Z to snap camera view"></canvas>
+
+        <!-- Drag & Drop Overlay -->
+        <div id="drop-overlay" class="hidden">
+          <div class="drop-box">
+            <div class="drop-title">Drop 3D files to inspect</div>
+            <div class="drop-sub">Supports .stl, .obj, .glb, .gltf, .ply, .3mf</div>
+          </div>
+        </div>
+
+        <!-- Subtle editorial shortcut footer -->
+        <div id="shortcut-hint">
+          click: select · shift+click: multi · f: focus · i: isolate · h: hide · b: fasteners · x: section · m: measure · c: changes · ?: help
+        </div>
+      </main>
+
+      <!-- Right Panel: Inspector, Section Viewer, Change Requests -->
+      <aside id="right-panel" class="panel">
+        <div class="panel-tabs">
+          <button class="panel-tab active" data-right-tab="inspect">Inspect</button>
+          <button class="panel-tab" data-right-tab="section">Section</button>
+          <button class="panel-tab" data-right-tab="requests">Requests <span id="tab-req-count" class="tab-badge accent hidden">0</span></button>
+        </div>
+
+        <!-- Inspect Tab -->
+        <div id="right-tab-inspect" class="panel-body active scroll-list">
+          <div id="inspect-empty" class="empty-state">
+            <div class="empty-title">Click any part in the viewport</div>
+            <div class="empty-sub">Inspect its name, group, dimensions, exact clicked coordinates, and source file — then queue notes to copy directly to your AI coding agent.</div>
+          </div>
+
+          <div id="inspect-content" class="hidden">
+            <div class="part-header-card">
+              <div class="part-title-row">
+                <span id="insp-swatch" class="part-swatch-lg"></span>
+                <div class="part-name-wrap">
+                  <div id="insp-name" class="part-name"></div>
+                  <div id="insp-sub" class="part-sub"></div>
+                </div>
+              </div>
+              <div class="copy-row">
+                <button id="btn-copy-name" class="primary-btn small">copy name</button>
+                <button id="btn-copy-ref" class="chrome-btn small">copy full ref</button>
+              </div>
+            </div>
+
+            <div class="action-grid">
+              <button id="btn-insp-focus" class="mini-btn" title="Zoom to part (F)">focus (f)</button>
+              <button id="btn-insp-isolate" class="mini-btn" title="Hide everything else (I)">isolate (i)</button>
+              <button id="btn-insp-hide" class="mini-btn" title="Hide selected (H)">hide (h)</button>
+              <button id="btn-insp-ghost" class="mini-btn" title="Toggle translucent ghost (G)">ghost (g)</button>
+              <button id="btn-insp-section" class="mini-btn" title="Snap section planes to part center">slice here</button>
+              <button id="btn-insp-diff" class="mini-btn" title="Compare against previous / Git HEAD">before ghost</button>
+            </div>
+
+            <div class="quick-note-box">
+              <label for="quick-note-input">Add to change requests</label>
+              <div class="quick-note-row">
+                <input id="quick-note-input" type="text" placeholder="e.g. fillet corner R15, widen bore +0.2mm…" />
+                <button id="btn-add-request" class="primary-btn small">+ add</button>
+              </div>
+              <label class="checkbox-inline">
+                <input id="chk-include-point" type="checkbox" checked />
+                Include clicked 3D coordinates &amp; active section
+              </label>
+            </div>
+
+            <div class="meta-table" id="insp-meta"></div>
+
+            <div id="multi-select-list" class="hidden">
+              <div class="section-label">Selected Parts (<span id="multi-count">0</span>)</div>
+              <div id="multi-items"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Section Viewer Tab -->
+        <div id="right-tab-section" class="panel-body scroll-list">
+          <div class="section-controls-head">
+            <button id="btn-section-snap-sel" class="mini-btn">snap to selected</button>
+            <button id="btn-section-reset" class="mini-btn">clear all cuts</button>
+          </div>
+
+          <div class="preset-row">
+            <button class="chip" data-sec-preset="x0">mid x</button>
+            <button class="chip" data-sec-preset="y0">mid y</button>
+            <button class="chip" data-sec-preset="zmid">mid z</button>
+            <button class="chip" data-sec-preset="corner">corner x+y</button>
+          </div>
+
+          <div class="section-options-row">
+            <label class="checkbox-inline">
+              <input id="chk-section-helpers" type="checkbox" checked />
+              Show plane gizmos
+            </label>
+            <label class="checkbox-inline">
+              <input id="chk-section-interior" type="checkbox" checked />
+              Tint cut interiors
+            </label>
+          </div>
+
+          <!-- X Axis -->
+          <div class="axis-card" data-axis="x">
+            <div class="axis-head">
+              <label class="axis-toggle">
+                <input type="checkbox" id="sec-x-on" />
+                <span class="axis-badge axis-x">X</span>
+                <span>Section X</span>
+              </label>
+              <button class="mini-btn" id="sec-x-flip" title="Flip kept side">≤ keep</button>
+            </div>
+            <input type="range" id="sec-x-slider" step="0.5" />
+            <div class="axis-fine">
+              <button class="mini-btn" data-nudge="x" data-delta="-5">-5</button>
+              <button class="mini-btn" data-nudge="x" data-delta="-1">-1</button>
+              <input type="number" id="sec-x-num" step="0.5" />
+              <span class="unit">mm</span>
+              <button class="mini-btn" data-nudge="x" data-delta="1">+1</button>
+              <button class="mini-btn" data-nudge="x" data-delta="5">+5</button>
+            </div>
+          </div>
+
+          <!-- Y Axis -->
+          <div class="axis-card" data-axis="y">
+            <div class="axis-head">
+              <label class="axis-toggle">
+                <input type="checkbox" id="sec-y-on" />
+                <span class="axis-badge axis-y">Y</span>
+                <span>Section Y</span>
+              </label>
+              <button class="mini-btn" id="sec-y-flip" title="Flip kept side">≤ keep</button>
+            </div>
+            <input type="range" id="sec-y-slider" step="0.5" />
+            <div class="axis-fine">
+              <button class="mini-btn" data-nudge="y" data-delta="-5">-5</button>
+              <button class="mini-btn" data-nudge="y" data-delta="-1">-1</button>
+              <input type="number" id="sec-y-num" step="0.5" />
+              <span class="unit">mm</span>
+              <button class="mini-btn" data-nudge="y" data-delta="1">+1</button>
+              <button class="mini-btn" data-nudge="y" data-delta="5">+5</button>
+            </div>
+          </div>
+
+          <!-- Z Axis -->
+          <div class="axis-card" data-axis="z">
+            <div class="axis-head">
+              <label class="axis-toggle">
+                <input type="checkbox" id="sec-z-on" />
+                <span class="axis-badge axis-z">Z</span>
+                <span>Section Z</span>
+              </label>
+              <button class="mini-btn" id="sec-z-flip" title="Flip kept side">≤ keep</button>
+            </div>
+            <input type="range" id="sec-z-slider" step="0.5" />
+            <div class="axis-fine">
+              <button class="mini-btn" data-nudge="z" data-delta="-5">-5</button>
+              <button class="mini-btn" data-nudge="z" data-delta="-1">-1</button>
+              <input type="number" id="sec-z-num" step="0.5" />
+              <span class="unit">mm</span>
+              <button class="mini-btn" data-nudge="z" data-delta="1">+1</button>
+              <button class="mini-btn" data-nudge="z" data-delta="5">+5</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Change Requests Tab -->
+        <div id="right-tab-requests" class="panel-body">
+          <div class="req-header">
+            <div class="req-desc">Queue part references &amp; notes, then copy a formatted prompt straight into your coding agent.</div>
+            <div class="req-actions">
+              <button id="btn-copy-prompt" class="primary-btn small">copy ai prompt</button>
+              <button id="btn-clear-requests" class="mini-btn">clear</button>
+            </div>
+          </div>
+          <div id="requests-list" class="scroll-list"></div>
+          <div class="req-preview-wrap">
+            <div class="section-label">Prompt Preview</div>
+            <pre id="prompt-preview"></pre>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Open Custom Path Modal -->
+  <div id="open-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>Open Any CAD Folder or File</span>
+        <button id="btn-close-modal" class="chrome-icon-btn small">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">Enter a local directory containing <code>.stl</code>, <code>.obj</code>, <code>.glb</code>, <code>.gltf</code>, <code>.ply</code>, or <code>.3mf</code> files — or a <code>.step</code>/<code>.stp</code> assembly file (auto-converted via OpenCASCADE). Relative paths resolve from the watched root.</p>
+        <input id="custom-path-input" type="text" placeholder="e.g. build/stl  or  /path/to/meshes  or  assembly.step" />
+        <div id="open-modal-error" class="modal-error hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="btn-cancel-modal" class="chrome-btn">cancel</button>
+        <button id="btn-confirm-open" class="primary-btn">open &amp; watch</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shortcuts Help Modal -->
+  <div id="help-modal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span>Keyboard Shortcuts &amp; Workflow</span>
+        <button id="btn-close-help" class="chrome-icon-btn small">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="shortcut-grid">
+          <div><kbd>Click</kbd> / <kbd>Shift+Click</kbd></div><div>Select / multi-select part (works inside section cuts)</div>
+          <div><kbd>Double-Click</kbd> / <kbd>F</kbd></div><div>Smoothly focus camera on selected part(s)</div>
+          <div><kbd>Shift+F</kbd></div><div>Fit entire assembly to viewport</div>
+          <div><kbd>I</kbd> / <kbd>H</kbd> / <kbd>A</kbd></div><div>Isolate selected · Hide selected · Show all parts</div>
+          <div><kbd>G</kbd></div><div>Toggle translucent ghost on selected part(s)</div>
+          <div><kbd>B</kbd></div><div>Toggle visibility of all screws, bolts &amp; nuts</div>
+          <div><kbd>X</kbd></div><div>Open &amp; toggle X/Y/Z Section Viewer</div>
+          <div><kbd>M</kbd></div><div>Point-to-point distance measurement (mm)</div>
+          <div><kbd>C</kbd> / <kbd>D</kbd></div><div>Highlight changed parts · Before/After Git HEAD ghost</div>
+          <div><kbd>O</kbd></div><div>Toggle Perspective / Orthographic camera</div>
+          <div><kbd>/</kbd></div><div>Filter parts tree</div>
+          <div><kbd>[</kbd> / <kbd>]</kbd></div><div>Collapse / expand left or right panel</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="btn-done-help" class="primary-btn">close</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+{
+  "name": "cad-ide",
+  "version": "1.0.0",
+  "description": "CAD IDE — an IDE for AI-driven agentic CAD with realtime hot-reload, clickable part inspection, X/Y/Z section cuts, Git before/after ghost diffs, and AI change-request prompts.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.17.0"
+  },
+  "bin": {
+    "cad-ide": "./bin/cad-ide.mjs"
+  },
+  "scripts": {
+    "start": "node bin/cad-ide.mjs start",
+    "serve": "node server.mjs",
+    "stop": "node bin/cad-ide.mjs stop",
+    "restart": "node bin/cad-ide.mjs restart",
+    "status": "node bin/cad-ide.mjs status",
+    "logs": "node bin/cad-ide.mjs logs"
+  },
+  "files": [
+    "bin/",
+    "public/",
+    "server.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {
+    "three": "^0.187.0"
+  }
+}
