@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
   <title>CAD IDE — Agentic 3D CAD Workspace</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 18 18' fill='none' stroke='%230d6960' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpolygon points='9,1.75 15.75,5.5 15.75,12.5 9,16.25 2.25,12.5 2.25,5.5'/%3E%3Cpolyline points='2.25,5.5 9,9.25 15.75,5.5'/%3E%3Cline x1='9' y1='9.25' x2='9' y2='16.25'/%3E%3C/svg%3E" />
   <script>
     (function () {
       try {
@@ -71,6 +72,11 @@
           <span class="live-dot"></span>
           <span id="live-text">connecting</span>
         </div>
+
+        <button id="build-pill" class="build-pill idle" type="button" aria-expanded="false" aria-controls="build-drawer" title="Build status &amp; quick rebuild (R)">
+          <span class="build-spinner" aria-hidden="true"></span>
+          <span id="build-pill-text">build</span>
+        </button>
       </div>
 
       <div class="topbar-group view-group">
@@ -84,6 +90,10 @@
 
         <button id="btn-proj" class="chrome-btn" title="Toggle Perspective / Orthographic (O)">persp</button>
         <button id="btn-up-axis" class="chrome-btn" title="Toggle Z-Up / Y-Up">z-up</button>
+        <button id="btn-views" class="chrome-btn" aria-haspopup="true" aria-expanded="false" title="Inspection view bookmarks (1–9 apply, Shift+1–9 save)">
+          <span>views</span>
+          <span id="views-count-badge" class="pill-count accent hidden">0</span>
+        </button>
 
         <div class="segmented" id="render-mode-group" title="Viewport shading mode">
           <button class="seg-btn active" data-mode="shaded">shaded</button>
@@ -120,6 +130,8 @@
 
         <span class="topbar-sep" aria-hidden="true"></span>
 
+        <button id="btn-command-palette" class="chrome-btn cmd-trigger-btn" title="Command palette (Ctrl+K / ⌘K)" aria-label="Open command palette">⌘K</button>
+
         <button id="btn-screenshot" class="chrome-icon-btn" title="Save clean PNG snapshot of viewport" aria-label="Save PNG snapshot">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
             <path d="M2 5.25A1.25 1.25 0 0 1 3.25 4h1.6l.9-1.5h4.5l.9 1.5h1.6A1.25 1.25 0 0 1 14 5.25v7.5A1.25 1.25 0 0 1 12.75 14H3.25A1.25 1.25 0 0 1 2 12.75v-7.5Z"/>
@@ -149,12 +161,24 @@
       </div>
     </header>
 
+    <!-- Inspection View Bookmarks Popover (fixed outside topbar overflow) -->
+    <div id="views-popover" class="views-popover hidden" role="dialog" aria-label="Inspection view bookmarks">
+      <div class="views-popover-head">
+        <button id="btn-view-save" class="primary-btn small">+ Save view</button>
+        <button id="btn-view-copy-link" class="chrome-btn small" title="Copy shareable URL for current view">Copy link</button>
+      </div>
+      <div id="views-list" class="views-list scroll-list"></div>
+      <div class="views-popover-foot">1–9: apply · Shift+1–9: save slot</div>
+    </div>
+
     <!-- Main Workspace -->
     <div id="workspace">
       <!-- Left Panel: Parts Tree & Change Feed -->
       <aside id="left-panel" class="panel">
         <div class="panel-tabs">
           <button class="panel-tab active" data-left-tab="parts">Parts <span id="tab-parts-count" class="tab-badge">0</span></button>
+          <button class="panel-tab" data-left-tab="bom" title="Non-printed bill of materials">BOM <span id="bom-count" class="tab-badge accent hidden"></span></button>
+          <button class="panel-tab" data-left-tab="verify" title="Verification diagnostics (interferences, contacts, clearances, joints, wrist fit)">Verify <span id="verify-count" class="tab-badge hidden"></span></button>
           <button class="panel-tab" data-left-tab="changes">Activity <span id="tab-changes-count" class="tab-badge warn hidden">0</span></button>
         </div>
 
@@ -175,9 +199,16 @@
           </div>
 
           <div class="quick-bar">
-            <button id="btn-show-all" class="mini-btn" title="Show all parts (A)">show all</button>
-            <button id="btn-hide-others" class="mini-btn" title="Isolate selected (I)">isolate</button>
-            <div class="explode-inline" title="Explode assembly outward from center">
+            <div class="quick-bar-row">
+              <button id="btn-show-all" class="mini-btn" title="Show all parts (A)">show all</button>
+              <button id="btn-hide-others" class="mini-btn" title="Isolate selected (I)">isolate</button>
+              <select id="explode-mode" class="explode-mode-select" aria-label="Explode mode" title="Explode mode: By group, Fastener pull-out, or Radial">
+                <option value="group" selected>By group</option>
+                <option value="fastener">Fastener pull-out</option>
+                <option value="radial">Radial</option>
+              </select>
+            </div>
+            <div class="explode-inline" title="Explode assembly (composes with pose)">
               <span>explode</span>
               <input id="explode-slider" type="range" min="0" max="100" value="0" />
               <span id="explode-val">0%</span>
@@ -185,6 +216,38 @@
           </div>
 
           <div id="parts-tree" class="scroll-list"></div>
+        </div>
+
+        <div id="left-tab-bom" class="panel-body">
+          <div class="bom-top">
+            <strong>Non-printed parts</strong>
+            <button class="mini-btn" id="bom-export" title="Export the visible order list as CSV" disabled>Export CSV</button>
+          </div>
+          <input type="search" id="bom-search" placeholder="Find hardware or a CAD part…" aria-label="Find hardware or a CAD part" autocomplete="off" />
+          <div class="bom-controls">
+            <select id="bom-category" aria-label="Hardware category"><option value="">All categories</option></select>
+            <label><input type="checkbox" id="bom-missing" checked /> To buy</label>
+          </div>
+          <div id="bom-info" aria-live="polite"></div>
+          <div id="bom-list" class="scroll-list"></div>
+          <div id="bom-footer">On-hand counts are saved on this device.</div>
+        </div>
+
+        <!-- Verification Inspector Tab -->
+        <div id="left-tab-verify" class="panel-body">
+          <div class="verify-top">
+            <strong>Verification</strong>
+            <button id="verify-refresh" class="mini-btn" title="Reload verification files from disk">refresh</button>
+          </div>
+          <input type="search" id="verify-search" placeholder="Filter part, kind, or file…" aria-label="Filter verification findings" autocomplete="off" />
+          <div id="verify-filters" class="filter-row">
+            <button class="chip" data-verify-filter="fail">Failures (0)</button>
+            <button class="chip" data-verify-filter="warn">Warnings (0)</button>
+            <button class="chip active" data-verify-filter="all">All (0)</button>
+          </div>
+          <div id="verify-stale-banner" class="verify-stale-banner hidden" role="status"></div>
+          <div id="verify-list" class="scroll-list"></div>
+          <div id="verify-sources"></div>
         </div>
 
         <!-- Activity / Changes Tab -->
@@ -228,6 +291,7 @@
           <span class="hover-swatch" id="hover-swatch"></span>
           <span class="hover-name" id="hover-name"></span>
           <span class="hover-group" id="hover-group"></span>
+          <span class="hover-hw hidden" id="hover-hw"></span>
           <span class="hover-badge hidden" id="hover-badge"></span>
         </div>
 
@@ -248,10 +312,37 @@
           </div>
         </div>
 
+        <!-- Wall Probe HUD -->
+        <div id="wall-probe-hud" class="hidden">
+          <div class="wall-probe-title">wall probe <span class="hint">click selected part · esc to exit</span></div>
+          <div id="wall-probe-readout">Click any surface on the selected part…</div>
+          <div class="wall-probe-actions">
+            <button id="btn-wall-probe-clear" class="mini-btn">clear</button>
+            <button id="btn-wall-probe-exit" class="mini-btn">done</button>
+          </div>
+        </div>
+
+        <!-- Wall Probe 3D-Anchored Point Label -->
+        <div id="wall-probe-pin" class="wall-probe-pin hidden" role="status" aria-live="polite"></div>
+
         <!-- Active Section Pill -->
         <div id="section-hud" class="hidden">
           <span id="section-hud-text"></span>
           <button id="btn-section-hud-clear" class="mini-btn">clear</button>
+        </div>
+
+        <!-- Instant Selection Quick-Export Pill -->
+        <div id="selection-hud" class="hidden" role="region" aria-label="Selected part quick actions">
+          <span class="sel-hud-swatch" id="sel-hud-swatch"></span>
+          <span class="sel-hud-name" id="sel-hud-name"></span>
+          <span class="sel-hud-hw hidden" id="sel-hud-hw"></span>
+          <span class="sel-hud-sep" aria-hidden="true"></span>
+          <button id="btn-hud-export-stl" class="primary-btn small" title="Download exportable .stl immediately (E)">
+            <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.75 7.5 8 10.75 11.25 7.5M2.5 13h11"/></svg>
+            export .stl
+          </button>
+          <button id="btn-hud-export-3mf" class="chrome-btn small" title="Download slicer-ready .3mf (flat on Z=0)">3mf</button>
+          <button id="btn-hud-copy-name" class="mini-btn" title="Copy part name">copy</button>
         </div>
 
         <!-- Interactive Clickable Axis Triad -->
@@ -267,15 +358,16 @@
 
         <!-- Subtle editorial shortcut footer -->
         <div id="shortcut-hint">
-          click: select · shift+click: multi · f: focus · i: isolate · h: hide · b: fasteners · x: section · m: measure · c: changes · ?: help
+          ⌘k: commands · click: select · shift+click: multi · e: export stl · f: focus · i: isolate · h: hide · b: fasteners · x: section · m: measure · c: changes · r: build · ?: help
         </div>
       </main>
 
-      <!-- Right Panel: Inspector, Section Viewer, Change Requests -->
+      <!-- Right Panel: Inspector, Section Viewer, Pose Rig, Change Requests -->
       <aside id="right-panel" class="panel">
         <div class="panel-tabs">
           <button class="panel-tab active" data-right-tab="inspect">Inspect</button>
           <button class="panel-tab" data-right-tab="section">Section</button>
+          <button class="panel-tab hidden" data-right-tab="pose" title="Kinematic Pose Rig (Daedalus R8)">Pose <span id="pose-tab-badge" class="tab-badge hidden"></span></button>
           <button class="panel-tab" data-right-tab="requests">Requests <span id="tab-req-count" class="tab-badge accent hidden">0</span></button>
         </div>
 
@@ -287,6 +379,8 @@
           </div>
 
           <div id="inspect-content" class="hidden">
+            <div id="insp-identity-card" class="identity-card hidden"></div>
+
             <div class="part-header-card">
               <div class="part-title-row">
                 <span id="insp-swatch" class="part-swatch-lg"></span>
@@ -296,9 +390,20 @@
                 </div>
               </div>
               <div class="copy-row">
-                <button id="btn-copy-name" class="primary-btn small">copy name</button>
+                <button id="btn-copy-name" class="chrome-btn small">copy name</button>
                 <button id="btn-copy-ref" class="chrome-btn small">copy full ref</button>
               </div>
+              <div class="export-row">
+                <button id="btn-export-stl" class="primary-btn small" title="Download exportable .stl immediately (E)">
+                  <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.75 7.5 8 10.75 11.25 7.5M2.5 13h11"/></svg>
+                  export .stl (e)
+                </button>
+                <button id="btn-export-3mf" class="chrome-btn small" title="Download slicer-ready .3mf (flat on Z=0)">3mf</button>
+              </div>
+              <label class="checkbox-inline export-orient-opt" title="When checked, uses print-bed-oriented STL if available; uncheck for assembly coordinates">
+                <input id="chk-export-oriented" type="checkbox" checked />
+                Use print-bed orientation when available
+              </label>
             </div>
 
             <div class="action-grid">
@@ -321,6 +426,12 @@
                 Include clicked 3D coordinates &amp; active section
               </label>
             </div>
+
+            <div id="insp-delta-card" class="delta-card hidden"></div>
+
+            <div id="insp-assembly-card" class="assembly-card hidden"></div>
+
+            <div id="insp-print-card" class="print-card hidden"></div>
 
             <div class="meta-table" id="insp-meta"></div>
 
@@ -420,6 +531,112 @@
           </div>
         </div>
 
+        <!-- Kinematic Pose Rig Tab (Daedalus R8) -->
+        <div id="right-tab-pose" class="panel-body scroll-list">
+          <div class="pose-presets-row">
+            <button id="btn-pose-home" class="mini-btn" title="Reset arm to Home pose (0, 0, 0, 0)">home</button>
+            <button id="btn-pose-fold" class="mini-btn" title="Set elbow fold to 160°">fold 160°</button>
+            <button id="btn-pose-animate" class="mini-btn" title="Sweep elbow fold smoothly between 0° and fold limit">animate fold</button>
+          </div>
+
+          <div class="cord-panel" id="pose-cords" hidden>
+            <label><input type="checkbox" id="show-cords"> Show cables</label>
+            <div class="cord-key"><span>Shoulder and elbow</span><span>Pitch</span><span>Yaw</span></div>
+          </div>
+
+          <div id="pose-env-card" class="pose-env-card status-neutral" role="status" aria-live="polite">
+            <div class="pose-env-head">
+              <span id="pose-env-pill" class="pose-env-pill">CLEAR</span>
+              <span id="pose-env-meta" class="pose-env-meta">grid (0°, 0°)</span>
+            </div>
+            <div id="pose-env-pairs" class="pose-env-pairs"></div>
+          </div>
+
+          <div id="pose-notice" class="pose-notice hidden">
+            Explode composes with pose · Export always uses unposed geometry.
+          </div>
+
+          <!-- Shoulder q -->
+          <div class="axis-card pose-joint-card" data-joint="q">
+            <div class="axis-head">
+              <span class="pose-joint-label"><span class="pose-badge">q</span> Shoulder</span>
+              <span class="pose-joint-range">-90° .. 90°</span>
+            </div>
+            <input type="range" id="pose-q-slider" min="-90" max="90" step="0.5" value="0" />
+            <div class="axis-fine">
+              <button class="mini-btn" data-pose-nudge="q" data-delta="-15">-15</button>
+              <button class="mini-btn" data-pose-nudge="q" data-delta="-5">-5</button>
+              <input type="number" id="pose-q-num" step="0.5" value="0" aria-label="Shoulder angle q (degrees)" />
+              <span class="unit">deg</span>
+              <button class="mini-btn" data-pose-nudge="q" data-delta="5">+5</button>
+              <button class="mini-btn" data-pose-nudge="q" data-delta="15">+15</button>
+            </div>
+          </div>
+
+          <!-- Elbow fold f -->
+          <div class="axis-card pose-joint-card" data-joint="f">
+            <div class="axis-head">
+              <span class="pose-joint-label"><span class="pose-badge">f</span> Elbow fold</span>
+              <span class="pose-joint-range">0° .. 160°</span>
+            </div>
+            <input type="range" id="pose-f-slider" min="0" max="160" step="0.5" value="0" />
+            <div class="axis-fine">
+              <button class="mini-btn" data-pose-nudge="f" data-delta="-15">-15</button>
+              <button class="mini-btn" data-pose-nudge="f" data-delta="-5">-5</button>
+              <input type="number" id="pose-f-num" step="0.5" value="0" aria-label="Elbow fold angle f (degrees)" />
+              <span class="unit">deg</span>
+              <button class="mini-btn" data-pose-nudge="f" data-delta="5">+5</button>
+              <button class="mini-btn" data-pose-nudge="f" data-delta="15">+15</button>
+            </div>
+          </div>
+
+          <!-- Wrist pitch u (rel. forearm) -->
+          <div class="axis-card pose-joint-card" data-joint="u">
+            <div class="axis-head">
+              <span class="pose-joint-label"><span class="pose-badge">u</span> Wrist pitch (rel.)</span>
+              <span class="pose-joint-range">u = w − q − f</span>
+            </div>
+            <input type="range" id="pose-u-slider" min="-90" max="90" step="0.5" value="0" />
+            <div class="axis-fine">
+              <button class="mini-btn" data-pose-nudge="u" data-delta="-15">-15</button>
+              <button class="mini-btn" data-pose-nudge="u" data-delta="-5">-5</button>
+              <input type="number" id="pose-u-num" step="0.5" value="0" aria-label="Wrist pitch relative to forearm u (degrees)" />
+              <span class="unit">deg</span>
+              <button class="mini-btn" data-pose-nudge="u" data-delta="5">+5</button>
+              <button class="mini-btn" data-pose-nudge="u" data-delta="15">+15</button>
+            </div>
+          </div>
+
+          <!-- Wrist yaw side -->
+          <div class="axis-card pose-joint-card" data-joint="side">
+            <div class="axis-head">
+              <span class="pose-joint-label"><span class="pose-badge">side</span> Wrist yaw</span>
+              <span class="pose-joint-range">-60° .. 60°</span>
+            </div>
+            <input type="range" id="pose-side-slider" min="-60" max="60" step="0.5" value="0" />
+            <div class="axis-fine">
+              <button class="mini-btn" data-pose-nudge="side" data-delta="-15">-15</button>
+              <button class="mini-btn" data-pose-nudge="side" data-delta="-5">-5</button>
+              <input type="number" id="pose-side-num" step="0.5" value="0" aria-label="Wrist yaw side angle (degrees)" />
+              <span class="unit">deg</span>
+              <button class="mini-btn" data-pose-nudge="side" data-delta="5">+5</button>
+              <button class="mini-btn" data-pose-nudge="side" data-delta="15">+15</button>
+            </div>
+          </div>
+
+          <!-- Derived / coupled kinematics readout -->
+          <div class="meta-table pose-readout-table">
+            <div class="meta-k">World w</div>
+            <div class="meta-v" id="pose-readout-w">0°</div>
+            <div class="meta-k">Rel. pitch u</div>
+            <div class="meta-v" id="pose-readout-u">0°</div>
+            <div class="meta-k">yaw_motor</div>
+            <div class="meta-v" id="pose-readout-yaw">0°</div>
+          </div>
+
+          <div id="pose-consts" class="pose-consts"></div>
+        </div>
+
         <!-- Change Requests Tab -->
         <div id="right-tab-requests" class="panel-body">
           <div class="req-header">
@@ -437,6 +654,34 @@
         </div>
       </aside>
     </div>
+
+    <!-- Bottom Build Status & Quick-Rebuild Drawer -->
+    <section id="build-drawer" class="build-drawer hidden" aria-label="Build status and quick rebuild">
+      <div class="build-drawer-head">
+        <div class="build-drawer-summary">
+          <span id="build-drawer-status" class="build-drawer-status idle">build</span>
+          <span id="build-drawer-meta" class="build-drawer-meta"></span>
+        </div>
+        <div class="build-drawer-actions">
+          <button id="btn-build-selected" class="chrome-btn small" type="button" disabled title="Select one or more parts to rebuild">Rebuild selected</button>
+          <button id="btn-build-mesh" class="chrome-btn small" type="button" disabled title="Rebuild changed part meshes (--mesh-only)">Mesh only</button>
+          <button id="btn-build-fast" class="primary-btn small" type="button" disabled title="Run fast verification checks (--fast)">Fast verify</button>
+          <button id="btn-build-cancel" class="chrome-btn small build-cancel-btn" type="button" disabled title="No build is currently running">Cancel</button>
+          <button id="btn-build-close" class="chrome-icon-btn small" type="button" title="Close build drawer (R / Esc)" aria-label="Close build drawer">×</button>
+        </div>
+      </div>
+      <div id="build-invalid-banner" class="build-invalid-banner hidden" role="alert"></div>
+      <div class="build-drawer-body">
+        <div class="build-waterfall-pane">
+          <div class="build-pane-title">Step timings</div>
+          <div id="build-waterfall" class="build-waterfall scroll-list"></div>
+        </div>
+        <div class="build-log-pane">
+          <div class="build-pane-title">Live log tail</div>
+          <pre id="build-log-tail" class="build-log-tail scroll-list empty">No build log output yet.</pre>
+        </div>
+      </div>
+    </section>
   </div>
 
   <!-- Open Custom Path Modal -->
@@ -467,7 +712,10 @@
       </div>
       <div class="modal-body">
         <div class="shortcut-grid">
+          <div><kbd>Ctrl+K</kbd> / <kbd>⌘K</kbd></div><div>Open command palette (parts, <code>&gt;</code> actions, <code>@</code> groups, <code>#</code> views, <code>!</code> verify, <code>$</code> hardware)</div>
           <div><kbd>Click</kbd> / <kbd>Shift+Click</kbd></div><div>Select / multi-select part (works inside section cuts)</div>
+          <div><kbd>Drag</kbd> / <kbd>Scroll</kbd></div><div>Orbit / zoom around the visible selection. Esc clears it.</div>
+          <div><kbd>E</kbd></div><div>Export selected part(s) as .stl immediately</div>
           <div><kbd>Double-Click</kbd> / <kbd>F</kbd></div><div>Smoothly focus camera on selected part(s)</div>
           <div><kbd>Shift+F</kbd></div><div>Fit entire assembly to viewport</div>
           <div><kbd>I</kbd> / <kbd>H</kbd> / <kbd>A</kbd></div><div>Isolate selected · Hide selected · Show all parts</div>
@@ -477,12 +725,41 @@
           <div><kbd>M</kbd></div><div>Point-to-point distance measurement (mm)</div>
           <div><kbd>C</kbd> / <kbd>D</kbd></div><div>Highlight changed parts · Before/After Git HEAD ghost</div>
           <div><kbd>O</kbd></div><div>Toggle Perspective / Orthographic camera</div>
+          <div><kbd>1</kbd>–<kbd>9</kbd> / <kbd>Shift+1</kbd>–<kbd>9</kbd></div><div>Apply / save inspection view bookmark slot</div>
+          <div><kbd>R</kbd></div><div>Toggle live build status &amp; quick-rebuild drawer</div>
           <div><kbd>/</kbd></div><div>Filter parts tree</div>
           <div><kbd>[</kbd> / <kbd>]</kbd></div><div>Collapse / expand left or right panel</div>
         </div>
       </div>
       <div class="modal-foot">
         <button id="btn-done-help" class="primary-btn">close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Command Palette Modal (Ctrl+K / Cmd+K) -->
+  <div id="command-palette-backdrop" class="cmd-backdrop hidden" role="dialog" aria-modal="true" aria-label="Command palette">
+    <div class="cmd-card">
+      <div class="cmd-input-wrap">
+        <span class="cmd-icon" aria-hidden="true">⌘</span>
+        <input id="cmd-palette-input" type="text" placeholder="Search parts, > actions, @ groups, # views, ! verify, $ hardware…" autocomplete="off" spellcheck="false" />
+        <kbd class="cmd-esc-kbd">esc</kbd>
+      </div>
+      <div id="cmd-palette-modes" class="cmd-modes">
+        <button class="chip active" data-cmd-prefix="">all</button>
+        <button class="chip" data-cmd-prefix=">">&gt; actions</button>
+        <button class="chip" data-cmd-prefix="@">@ groups</button>
+        <button class="chip" data-cmd-prefix="#"># views</button>
+        <button class="chip" data-cmd-prefix="!">! verify</button>
+        <button class="chip" data-cmd-prefix="$">$ hardware</button>
+        <span id="cmd-palette-count" class="cmd-count"></span>
+      </div>
+      <div id="cmd-palette-list" class="cmd-list scroll-list" role="listbox" aria-label="Command results"></div>
+      <div class="cmd-foot">
+        <span><kbd>↑</kbd><kbd>↓</kbd> move</span>
+        <span><kbd>↵</kbd> run</span>
+        <span><kbd>⇧↵</kbd> isolate part</span>
+        <span><kbd>esc</kbd> close</span>
       </div>
     </div>
   </div>

@@ -21,6 +21,7 @@
   "files": [
     "bin/",
     "public/",
+    "lib/",
     "server.mjs",
     "README.md",
     "LICENSE"

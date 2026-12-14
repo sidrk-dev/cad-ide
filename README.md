@@ -12,9 +12,18 @@ Zero build steps, a single dependency (`three`), **Light** and **Dark** editoria
 
 - **Zero-Dropout Background Daemon (`cad-ide start`)** — Spawns the server in its own detached session with `SIGHUP` protection, PID tracking, health checks, and log files under `~/.cad-ide/`. Never drops out when an AI coding agent finishes a turn or restarts.
 - **Realtime Hot-Swap (SSE)** — Watches your CAD workspace and hot-reloads changed parts in place while preserving camera angle, visibility, selection, and section cuts.
+- **Click-to-Export `.stl` & `.3mf` (`E`)** — Click any part (or `Shift+Click` multiple parts) and download an exportable `.stl` or slicer-ready `.3mf` immediately from the viewport pill or Inspector. Automatically uses print-bed-oriented STLs when available, with an in-browser binary STL exporter fallback for `.obj`/`.glb`/`.ply`/drag-and-dropped files.
 - **Click-to-Identify & AI Change Request Builder** — Click any part to inspect its name, group, bounding box, clicked 3D coordinates, and source `file:line` reference. Attach quick notes and click **Copy AI Prompt** to feed exact part references straight back to your agent.
 - **Interactive X / Y / Z Section Viewer (`X`)** — Independent and combinable clipping planes with interior solid tinting, plane gizmos, flip, `±1mm` / `±5mm` nudges, and **clipping-aware picking** (click internal parts exposed by a cut).
 - **Changes (`C`) & Before-Ghost Diff (`D`)** — Highlights parts modified during the session or vs. Git `HEAD` and overlays the previous geometry as a translucent ghost.
+- **Per-Part Geometry Deltas** — Tracks per-part volume, surface area, bounding-box dimensions, triangle count, and estimated PLA mass (`1.24 g/cm³`) across live rebuilds, surfacing a compact **Δ since last rebuild** card in the Inspector and short delta badges in the Activity panel.
+- **Verification Inspector (`Verify` tab)** — Parses on-disk verification outputs (`tests/common.txt`, `touch.txt`, `strand_contacts.txt`, `clearance.csv`, `joints.csv` + `joints.json`, `wrist_fit.csv`) into a clickable 3D diagnostic list with red/amber part tinting, one-click **Go to pose** replay for sweep/strand contacts, overlap/union section slicing, AI fix prompts, staleness warnings against the newest STL, and live SSE refresh (`verify_changed`).
+- **Printability Inspector (Inspector `Print` card)** — Parses `tests/print.csv`, `tests/SV06.csv`, `tests/slices.txt`, and `tests/neptune_slices.txt` to surface plate, material, bed face, print dimensions, volume & material-density mass estimate, plate support %, one-click **Select plate siblings**, a non-destructive print-orientation **Overhang view** overlay (`<42°` amber, `<30°` / `>60°` from vertical red, excluding the build plate), and interactive **Wall probe** local thickness measurement (`<1.2 mm` flagged red).
+- **Live Build Status Bar & Quick-Rebuild Runner (`R`)** — Compact top-bar pill showing last build result, live elapsed timer + current step, failure state, or externally triggered agent builds. Clicking it opens a bottom drawer with a proportional step-timing waterfall, scrollable live log tail, and quick-rebuild controls (**Rebuild selected**, **Mesh only**, **Fast verify**, **Cancel**), also accessible from the Command Palette.
+- **Command Palette (`Ctrl+K` / `⌘K`)** — Fuzzy-search parts (`↵` select+focus, `⇧↵` isolate), groups (`@`), built-in actions & pose presets (`>`), saved views (`#`), and Verify findings (`!`) from anywhere (even when an input is focused), with highlighted matches and `localStorage`-backed recent commands.
+- **Group-Aware Explode & Fastener Pull-Out** — Choose **By group** (default, keeping subassemblies intact), **Fastener pull-out** (structural parts stay put while screws/nuts pull out along `tests/insertion.csv` load-from axes, with matching-bolt and radial fallbacks), or legacy **Radial**. Composes live with kinematic poses and hot-swapped meshes, and surfaces an **Assembly** card in the Inspector with one-click **Highlight blockers**.
+- **Kinematic Pose Rig (`Pose` tab, Daedalus R8)** — Forward kinematics mirroring `R8/tests/check.cpp` across all 17 assembly groups (`part.groupIndex`), driven by `tests/motor_axes.h` constants with live `tests/envelope.csv` / `grid.csv` collision-status feedback, fold animation, sweep-contact replay, and bookmark persistence. Export always outputs unposed geometry; explode composes cleanly with posed frames.
+- **Inspection View Bookmarks (`1–9` / `Shift+1–9`)** — Save, rename, delete, and share inspection views (camera, projection/ortho zoom, section planes, hidden/isolated parts by name, fastener visibility, and kinematic pose) per model in `localStorage` or via URL hash links (`#view=...`).
 - **Light & Dark Editorial Modes (`T`)** — Archival paper light mode and charcoal dark mode, live-synced across UI chrome and the Three.js backdrop, lighting, floor grid, edges, and clickable 3D axis triad.
 - **Hardware & Fasteners Toggle (`B`)** — One-click hide/show for screws, bolts, nuts, washers, and pins.
 - **Surface-to-Surface Measure (`M`)** — Click any two surfaces (including exposed section interiors) for Euclidean distance and `ΔX / ΔY / ΔZ`.
@@ -106,25 +115,88 @@ Place a `manifest.json` inside any mesh directory to give parts custom groups, c
 
 ---
 
+## Nonprinted parts
+
+Open **BOM** in the left sidebar. Its badge counts required hardware types still needed. The tab opens with **To buy** checked and totals the remaining units in the current filter. Search by part name or hardware spec, expand a row for notes, or choose **Locate** to focus the matching meshes. Record inventory under **Have** and clear **To buy** to see covered and optional items. **Export CSV** saves the current filter. Counts are local to this browser, model and item description. A change of specification creates a new inventory line.
+
+A model directory can contain `BOM_hardware.csv` with `Item,Qty` columns. For folders called `mesh`, `meshes` or `assembly`, the parent inside the workspace is also searched. The optional `BOM_hardware.json` from R8 links quantities to mesh names and notes only when its CSV hash matches. The server watches both files independently of STL changes. Other models and single files show an empty tab.
+
+To link directly to this panel use `/?model=R8%2Fmesh&tab=bom`. Run `node --test test/*` in the viewer directory to exercise parsing, inventory, filtering and live refresh.
+
+## Verification Inspector
+
+Open **Verify** in the left sidebar (or link directly with `/?model=R8%2Fmesh&tab=verify`). Its badge shows the failure count in red when `fail > 0` or a green `✓` when all checks pass. Filter by **Failures**, **Warnings**, **All**, or text search. Clicking any finding selects and focuses the affected parts, tints Part A red and Part B amber, and reveals **Slice here** (snaps section planes to the overlap/union box), **Queue AI fix** (adds a detailed prompt to Change Requests), and **Clear**.
+
+- **API endpoint**: `GET /api/verify?model=<id>` returns `{ sources: [{ file, status, mtime, count }], findings: [{ id, kind, severity, parts, value, unit, pose?, source, message }], summary: { fail, warn }, newestMeshMtime, revision }`.
+- **Live updates**: The server watches `tests/` alongside the model directory and broadcasts a debounced SSE `verify_changed` event whenever verification outputs change or become stale relative to rebuilt STLs.
+- **Staleness**: Any result file whose `mtime` is older than the newest `.stl` in the mesh folder is marked `STALE`. Run `bash R8/build.sh --fast` to refresh home checks, or `bash R8/build.sh` for sweep and strand checks.
+
+## Kinematic Pose Rig (Daedalus R8)
+
+Open **Pose** in the right sidebar (or link directly with `/?model=R8%2Fmesh&tab=pose`). The tab appears automatically for Daedalus R8 assemblies and stays hidden for non-R8 models.
+
+- **Exact `check.cpp` kinematics**: State is `(q, f, w, side)` so sweep/strand verification poses replay verbatim, with forearm-relative wrist pitch `u = w − q − f` and coupled `yaw_motor = q − w − side` displayed live. Constants (`yawMotorZ`, `pitchMotorZ`, `elbowTilt`, `elbowC`) are parsed server-side from `tests/motor_axes.h` (falling back to `ref/capstan.json` and `ref/wrist_ropes.json` if needed).
+- **Presets & animation**: Jump to **Home** `(0, 0, 0, 0)`, **Fold 160°** `(0, 160, 160, 0)`, or toggle **Animate fold** to sweep `f` smoothly across the full fold range.
+- **Envelope & grid status**: Displays the nearest 5° `(q, f)` cell from `tests/envelope.csv` and `tests/grid.csv` (`CLEAR`, `CAUTION`, or `EXCLUDED`) with clickable collision-pair chips to focus the colliding parts.
+- **Verify & Bookmarks integration**: Sweep-contact and strand-contact findings in **Verify** include a **Go to pose** button that moves the arm to `{q, f, w, side}` and focuses the contacting parts. Saved inspection views and `#view=` share links persist the pose while remaining backward-compatible with older pose-less views.
+- **Safe CAD workflow**: Hot-swapped meshes inherit the active pose and explode state, section planes / raycasting / measure / selection boxes operate in posed world space, **Explode** composes with the active pose (moving groups outward in posed world space and pulling fasteners along their posed insertion axes), and **STL / 3MF export** always writes the unposed geometry.
+- **API & live refresh**: Exposed via `kinematics` on `GET /api/model?id=<id>` and `GET /api/kinematics?model=<id>` (returns `null` for non-R8 models). Changes to `tests/motor_axes.h`, `tests/envelope.csv`, `tests/grid.csv`, or `ref/*.json` stream live over SSE (`kinematics_changed`).
+
+## Command Palette & Group-Aware Explode
+
+- **Command Palette (`Ctrl+K` / `⌘K` or top-bar `⌘K`)**: Type to fuzzy-search across all parts, groups, actions, saved views, Verify findings, and (when available) pose presets. Filter by prefix: `>` actions & pose presets, `@` groups, `#` saved views, `!` Verify findings. Press `↵` to run (select + focus on parts) or `⇧↵` to isolate a part/group. Recently used commands appear first on an empty query.
+- **Explode Modes**: Use the mode selector next to the **explode** slider in the Parts panel:
+  - **By group** (default): moves every part in each `groupIndex` by one shared offset away from the assembly center so subassemblies stay intact.
+  - **Fastener pull-out**: leaves structural parts stationary and pulls fasteners out along their `Load_from` axis from `tests/insertion.csv` (falling back to the matching bolt's screw axis, e.g. `FooNut` → `Foo`, or radial direction).
+  - **Radial**: legacy per-part radial explode.
+- **Inspector Assembly Card & Insertion API**: Selecting a part present in `tests/insertion.csv` reveals an **Assembly** card showing its load-from axis, stage, and a **Highlight blockers** button that tints `Blocked_by_if_closed` (red) and `Straight_key_blockers` (amber) parts and clears automatically on deselect.
+  - **API endpoint**: `GET /api/insertion?model=<id>` parses `tests/insertion.csv` with workspace containment and returns `{ available, rows, byPart, revision }` (or `{ available: false, rows: [], byPart: {}, revision: "empty" }` for non-R8 models). Edits to `tests/insertion.csv` stream live over SSE (`insertion_changed`).
+
+## Live Build Status & Quick-Rebuild Runner
+
+Click the build status pill next to the **live** indicator in the top bar (or press `R`) to open the bottom build drawer:
+
+- **Passive watching (works with external builds)**: Watches `checks/assemble8.log` and `checks/interfaces8.log` under the workspace root to parse part counts (`total` / `cached` / `built`), build duration, invalid OpenCASCADE shapes, and interface check status. On Linux, it also detects external builds in progress (`building (external)`) via recent mesh/log writes and a guarded `/proc` scan scoped to the current workspace root.
+- **Quick-rebuild drawer & Command Palette**: View a step-timing waterfall scaled by `dt`, a scrollable 200-line live log tail, and trigger **Rebuild selected** (`--parts`), **Mesh only** (`--mesh-only`), **Fast verify** (`--fast`), or **Cancel** (`SIGTERM` to the child process group). The same actions are registered in the Command Palette (`Build: rebuild selected parts`, `Build: mesh only`, `Build: fast verify`, `Build: cancel`). When a build finishes cleanly, a toast reports the timing while modified meshes hot-reload automatically over SSE.
+- **API endpoints & SSE**:
+  - `GET /api/build/status` — returns `{ running, external, mode, startedAt, steps, tail, last: { ok, mode, totalSec, parts, cached, built, invalid, interfaces, finishedAt }, triggerEnabled }`.
+  - `POST /api/build` — JSON `{ mode, parts?, modelId? }`; single-flight (returns `409` if either a runner build or an external build is already in progress).
+  - `POST /api/build/cancel` — sends `SIGTERM` to the active runner process group (returns `409` if idle or external).
+  - SSE `build_status` events — streamed on `/api/events`, throttled to `≤ 4/s`.
+- **Security**: The build trigger is **loopback-only** (`127.0.0.1`, `localhost`, `::1`) and only enabled when `R8/build.sh` exists inside the workspace root; on non-loopback binds or non-R8 workspaces the trigger is disabled (`403`) while passive log watching remains active. Only three whitelisted modes (`mesh-only`, `parts`, `fast`) are permitted — never `full` and never arbitrary flags. Part names are strictly validated against `/^[A-Za-z0-9_]+$/` (max 30) and verified against the current model's part list, then passed as separate `argv` entries without shell interpolation.
+
+## Printability Inspector
+
+Selecting any printed part present in `tests/print.csv` reveals a **Print** card in the Inspector (hidden for non-printed hardware and non-R8 models):
+
+- **Print metadata & plate siblings**: Shows build plate (with bed size), material, bed face, print-oriented dimensions (`W × D × H`), volume in `cm³`, estimated mass using material densities (`PLA` / `PLAplus`: `1.24`, `PETG`: `1.27`, `PETCF`: `1.30 g/cm³`), and plate support share % + layer count from `tests/slices.txt` (falling back to `tests/neptune_slices.txt`). Click **Select plate siblings** to select all loaded parts on the same plate.
+- **Overhang view**: Toggles a non-destructive vertex-colored overlay mesh on the selected printed part (leaving base materials and Verify/Blocker tints untouched) evaluated in **print orientation** via the `BedFace` mapping (`+Z` → `-Z` up, `-X` → `+X` up, etc., plus `local` ±102° orientation for `shoe`/`twinshoe`). Uses PrusaSlicer's build-plate slope convention (`slopeFromPlateDeg = acos(-n · up) * 180 / π`, matching `slice.sh --support-material-threshold 42`): faces on the build plate plane are excluded, `< 42°` from the build plate (`> 48°` past vertical) are shaded **amber**, and `< 30°` from the build plate (`> 60°` past vertical) are shaded **red**. Clears automatically on deselect or toggle off.
+- **Wall probe**: Toggles interactive wall-thickness probing (mutually exclusive with Measure mode; `Esc` exits). Clicking any surface on the selected part casts an inward ray along `−normal` from just inside the surface against the same mesh and displays a 3D-anchored HUD label with local wall thickness in `mm`, flagging thin walls `< 1.2 mm` (two 0.6 mm-nozzle perimeters) in **red**.
+- **Command Palette actions**: `Print: toggle overhang view`, `Print: wall probe`, and `Print: select plate siblings`.
+- **API & live updates**: `GET /api/printability?model=<id>` returns `{ available, byPart, plates, plateOrder, sliceProfilesAvailable, revision }` with workspace containment (empty for non-R8 models). Edits to `tests/print.csv`, `tests/SV06.csv`, `tests/slices.txt`, or `tests/neptune_slices.txt` stream debounced SSE `printability_changed` events.
+
 ## Keyboard Shortcuts
 
 | Key | Action | Key | Action |
 |---|---|---|---|
+| `Ctrl+K` / `⌘K` | Toggle Command Palette | `Shift+Enter` (in palette) | Isolate part / group |
 | `Click` | Select part | `Shift+Click` | Multi-select |
-| `Dbl-Click` | Focus part | `Esc` | Clear selection / close modal |
+| `E` | Export selected `.stl` | `Dbl-Click` | Focus part |
 | `F` / `Shift+F` | Focus selection / Fit all | `O` | Perspective / Orthographic |
+| `Esc` | Clear selection / close modal | `?` | Open Shortcuts reference |
 | `X` | Toggle Section Viewer | `M` | Toggle Measure tool |
 | `B` | Toggle Fasteners visibility | `C` | Highlight Changed parts |
 | `D` | Toggle Before-Ghost diff | `G` | Toggle Ghost (X-ray) |
 | `I` | Isolate selection | `H` / `A` | Hide selection / Show all |
-| `T` | Toggle Light / Dark theme | `/` | Search parts |
-| `[` / `]` | Toggle Left / Right panels | `?` | Open Shortcuts reference |
+| `R` | Toggle Build status drawer | `/` | Search parts |
+| `T` | Toggle Light / Dark theme | `1`–`9` / `Shift+1`–`9` | Apply / save view bookmark slot |
+| `[` / `]` | Toggle Left / Right panels | | |
 
 ---
 
-## Prompt for Your AI Agent
+## Prompt to Set Up with an AI Agent
 
-Send your friend the GitHub repository link along with this prompt so their AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.) sets up **CAD IDE** in one shot:
+Paste this prompt into any AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.) inside your CAD project:
 
 ```text
 Set up CAD IDE (<GITHUB_REPO_URL>) as a persistent realtime 3D CAD IDE for this project:

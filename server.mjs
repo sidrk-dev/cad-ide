@@ -1,5 +1,12 @@
 #!/usr/bin/env node
 import http from 'node:http';
+import { diffSnapshots } from './public/live-parts.js';
+import { readHardwareBom } from './lib/bom.mjs';
+import { createBuildRunner } from './lib/build-runner.mjs';
+import { readInsertionData } from './lib/insertion.mjs';
+import { readKinematics } from './lib/kinematics.mjs';
+import { readPrintabilityData } from './lib/printability.mjs';
+import { readVerificationReport } from './lib/verify.mjs';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
@@ -69,6 +76,8 @@ const CACHE_DIR = path.join(OPTS.root, '.viewer_cache');
 // In-memory registries and caches
 const customModels = new Map(); // id -> model descriptor
 const statHashCache = new Map(); // absPath -> { size, mtimeMs, hash, triCount }
+const MAX_STAT_HASH_CACHE = 4000;
+const WATCHER_IDLE_MS = Math.max(50, Number(process.env.CAD_IDE_WATCHER_IDLE_MS || 5000));
 const sourceHintCache = new Map(); // parentDir -> { mtimeKey, map }
 const modelSnapshots = new Map(); // modelId -> { revision, partsById: Map, groups: [], scannedAt }
 const sseClients = new Map(); // clientId -> { res, modelId }
@@ -258,7 +267,14 @@ async function inspectMeshFile(absPath) {
 
   const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12);
   const info = { size: st.size, mtimeMs: st.mtimeMs, hash, triCount, valid };
-  if (valid) statHashCache.set(absPath, info);
+  if (valid) {
+    if (statHashCache.has(absPath)) statHashCache.delete(absPath);
+    statHashCache.set(absPath, info);
+    if (statHashCache.size > MAX_STAT_HASH_CACHE) {
+      const oldestKey = statHashCache.keys().next().value;
+      if (oldestKey !== undefined) statHashCache.delete(oldestKey);
+    }
+  }
   return info;
 }
 
@@ -308,6 +324,7 @@ async function loadAssemblyMeta(modelDir) {
     W: { color: '#e6ebf0', material: 'light' },
     P: { color: '#d8e0e8', material: 'printed' },
     C: { color: '#272e36', material: 'carbon' },
+    R: { color: '#307672', material: 'rubber' },
   };
 
   const partMeta = new Map();
@@ -610,12 +627,13 @@ async function scanModel(modelEntry) {
     singleFile = path.basename(modelEntry.path);
   }
 
-  const [manifest, assemblyMeta, printableSet, sourceHints, gitInfo] = await Promise.all([
+  const [manifest, assemblyMeta, printableSet, sourceHints, gitInfo, bom] = await Promise.all([
     loadManifestMeta(baseDir),
     loadAssemblyMeta(baseDir),
     findPrintableStls(baseDir),
     findSourceHints(baseDir),
     getGitStatusMap(baseDir),
+    readHardwareBom(modelEntry, OPTS.root),
   ]);
 
   const manifestPartsByFile = new Map();
@@ -740,9 +758,13 @@ async function scanModel(modelEntry) {
     if (p.printable) g.printableCount++;
   }
 
-  const prev = modelSnapshots.get(modelEntry.id);
-  const revision = (prev?.revision || 0) + 1;
+
   const partsById = new Map(parts.map(p => [p.id, p]));
+  const groups = Array.from(groupMap.values());
+  const kinematics = await readKinematics(modelEntry, OPTS.root, {
+    groupNames: groups.map(g => g.name),
+  });
+  const revision = (modelSnapshots.get(modelEntry.id)?.revision || 0) + 1;
   const snapshot = {
     modelId: modelEntry.id,
     label: manifest?.title || modelEntry.label,
@@ -756,82 +778,154 @@ async function scanModel(modelEntry) {
     scannedAt: Date.now(),
     parts,
     partsById,
-    groups: Array.from(groupMap.values()),
+    bom,
+    kinematics,
+    groups,
   };
   modelSnapshots.set(modelEntry.id, snapshot);
   return snapshot;
 }
 
-// Compute diff between old snapshot and new snapshot
-function diffSnapshots(oldSnap, newSnap) {
-  const added = [];
-  const modified = [];
-  const removed = [];
-  const metaChanged = [];
-
-  for (const [id, part] of newSnap.partsById) {
-    const prev = oldSnap?.partsById.get(id);
-    if (!prev) {
-      added.push(part);
-    } else if (prev.hash !== part.hash) {
-      modified.push(part);
-    } else if (
-      prev.gitStatus !== part.gitStatus ||
-      prev.group !== part.group ||
-      prev.color !== part.color ||
-      prev.source !== part.source
-    ) {
-      metaChanged.push(part);
-    }
-  }
-  if (oldSnap) {
-    for (const [id, prev] of oldSnap.partsById) {
-      if (!newSnap.partsById.has(id)) {
-        removed.push({ id, name: prev.name, group: prev.group });
-      }
-    }
-  }
-  return { added, modified, removed, metaChanged };
-}
-
-function broadcastToModel(modelId, eventName, payload) {
+function broadcastAll(eventName, payload) {
   const data = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
   for (const client of sseClients.values()) {
-    if (client.modelId === modelId) {
-      try {
-        client.res.write(data);
-      } catch {}
-    }
+    try {
+      client.res.write(data);
+    } catch {}
+  }
+}
+
+const buildRunner = createBuildRunner({
+  root: OPTS.root,
+  host: OPTS.host,
+  onChange: (status) => broadcastAll('build_status', status),
+});
+
+async function syncVerifyToClients(modelEntry) {
+  let hasClients = false;
+  for (const client of sseClients.values()) {
+    if (client.modelId === modelEntry.id) { hasClients = true; break; }
+  }
+  if (!hasClients) return;
+  const report = await readVerificationReport(modelEntry, OPTS.root);
+  for (const client of sseClients.values()) {
+    if (client.modelId !== modelEntry.id || client.verifyRevision === report.revision) continue;
+    const data = JSON.stringify({ modelId: modelEntry.id, report });
+    try {
+      client.res.write(`event: verify_changed\ndata: ${data}\n\n`);
+      client.verifyRevision = report.revision;
+    } catch {}
+  }
+}
+
+async function syncKinematicsToClients(modelEntry) {
+  let hasClients = false;
+  for (const client of sseClients.values()) {
+    if (client.modelId === modelEntry.id) { hasClients = true; break; }
+  }
+  if (!hasClients) return;
+  const snap = modelSnapshots.get(modelEntry.id);
+  const kinematics = await readKinematics(modelEntry, OPTS.root, {
+    groupNames: snap ? snap.groups.map(g => g.name) : undefined,
+  });
+  if (snap) snap.kinematics = kinematics;
+  const nextRev = kinematics?.revision ?? null;
+  for (const client of sseClients.values()) {
+    if (client.modelId !== modelEntry.id || client.kinematicsRevision === nextRev) continue;
+    const data = JSON.stringify({ modelId: modelEntry.id, kinematics });
+    try {
+      client.res.write(`event: kinematics_changed\ndata: ${data}\n\n`);
+      client.kinematicsRevision = nextRev;
+    } catch {}
+  }
+}
+
+async function syncInsertionToClients(modelEntry) {
+  let hasClients = false;
+  for (const client of sseClients.values()) {
+    if (client.modelId === modelEntry.id) { hasClients = true; break; }
+  }
+  if (!hasClients) return;
+  const insertion = await readInsertionData(modelEntry, OPTS.root);
+  const nextRev = insertion?.revision ?? 'empty';
+  for (const client of sseClients.values()) {
+    if (client.modelId !== modelEntry.id || client.insertionRevision === nextRev) continue;
+    const data = JSON.stringify({ modelId: modelEntry.id, insertion });
+    try {
+      client.res.write(`event: insertion_changed\ndata: ${data}\n\n`);
+      client.insertionRevision = nextRev;
+    } catch {}
+  }
+}
+
+async function syncPrintabilityToClients(modelEntry) {
+  let hasClients = false;
+  for (const client of sseClients.values()) {
+    if (client.modelId === modelEntry.id) { hasClients = true; break; }
+  }
+  if (!hasClients) return;
+  const printability = await readPrintabilityData(modelEntry, OPTS.root);
+  const nextRev = printability?.revision ?? 'empty';
+  for (const client of sseClients.values()) {
+    if (client.modelId !== modelEntry.id || client.printabilityRevision === nextRev) continue;
+    const data = JSON.stringify({ modelId: modelEntry.id, printability });
+    try {
+      client.res.write(`event: printability_changed\ndata: ${data}\n\n`);
+      client.printabilityRevision = nextRev;
+    } catch {}
   }
 }
 
 async function triggerModelRescan(modelEntry, reason = 'watch') {
-  const oldSnap = modelSnapshots.get(modelEntry.id);
   const newSnap = await scanModel(modelEntry);
-  const diff = diffSnapshots(oldSnap, newSnap);
 
-  const kinChanged = JSON.stringify(oldSnap?.kinematics || null) !== JSON.stringify(newSnap.kinematics || null);
-  const hasChanges =
-    diff.added.length > 0 ||
-    diff.modified.length > 0 ||
-    diff.removed.length > 0 ||
-    diff.metaChanged.length > 0 ||
-    kinChanged;
+  // Track delivery per connected tab. Another tab can refresh its
+  // snapshot between a file change and this watcher firing.
+  for (const client of sseClients.values()) {
+    if (client.modelId !== modelEntry.id || client.bomRevision === newSnap.bom?.revision) continue;
+    const data = JSON.stringify({ modelId: modelEntry.id, bom: newSnap.bom });
+    try {
+      client.res.write(`event: bom_changed\ndata: ${data}\n\n`);
+      client.bomRevision = newSnap.bom?.revision;
+    } catch {}
+  }
 
-  if (hasChanges) {
-    broadcastToModel(modelEntry.id, 'parts_changed', {
-      modelId: modelEntry.id,
-      revision: newSnap.revision,
-      timestamp: Date.now(),
-      reason,
-      added: diff.added.map(stripAbs),
-      modified: diff.modified.map(stripAbs),
-      metaChanged: diff.metaChanged.map(stripAbs),
-      removed: diff.removed,
-      groups: newSnap.groups,
-      kinematics: newSnap.kinematics || null,
-      totalParts: newSnap.parts.length,
-    });
+  const nextKinRev = newSnap.kinematics?.revision ?? null;
+  for (const client of sseClients.values()) {
+    if (client.modelId !== modelEntry.id || client.kinematicsRevision === nextKinRev) continue;
+    const data = JSON.stringify({ modelId: modelEntry.id, kinematics: newSnap.kinematics });
+    try {
+      client.res.write(`event: kinematics_changed\ndata: ${data}\n\n`);
+      client.kinematicsRevision = nextKinRev;
+    } catch {}
+  }
+
+  await syncVerifyToClients(modelEntry);
+  await syncInsertionToClients(modelEntry);
+  await syncPrintabilityToClients(modelEntry);
+
+  // A second tab fetching /api/model must not consume the first tab's
+  // changes. Compare against the last parts delivered on each stream.
+  for (const client of sseClients.values()) {
+    if (client.modelId !== modelEntry.id || client.snapshot.revision >= newSnap.revision) continue;
+    const diff = diffSnapshots(client.snapshot, newSnap);
+    if (Object.values(diff).some(list => list.length)) {
+      const payload = {
+        modelId: modelEntry.id,
+        revision: newSnap.revision,
+        timestamp: Date.now(),
+        reason,
+        added: diff.added.map(stripAbs),
+        modified: diff.modified.map(stripAbs),
+        metaChanged: diff.metaChanged.map(stripAbs),
+        removed: diff.removed,
+        groups: newSnap.groups,
+        kinematics: newSnap.kinematics || null,
+        totalParts: newSnap.parts.length,
+      };
+      client.res.write(`event: parts_changed\ndata: ${JSON.stringify(payload)}\n\n`);
+    }
+    client.snapshot = newSnap;
   }
 }
 
@@ -840,20 +934,168 @@ function stripAbs(part) {
   return rest;
 }
 
-function ensureModelWatcher(modelEntry, baseDir) {
-  if (modelWatchers.has(modelEntry.id)) return;
+function hasSseClientsForModel(modelId) {
+  for (const c of sseClients.values()) {
+    if (c.modelId === modelId) return true;
+  }
+  return false;
+}
 
-  const watchers = [];
+function scheduleWatcherCleanup(modelId, delayMs = WATCHER_IDLE_MS) {
+  const entry = modelWatchers.get(modelId);
+  if (!entry) return;
+  if (hasSseClientsForModel(modelId)) {
+    entry.cancelIdleCleanup();
+    return;
+  }
+  entry.scheduleIdleCleanup(delayMs);
+}
+
+function cancelWatcherCleanup(modelId) {
+  const entry = modelWatchers.get(modelId);
+  if (entry) entry.cancelIdleCleanup();
+}
+
+function ensureModelWatcher(modelEntry, baseDir) {
+  const existing = modelWatchers.get(modelEntry.id);
+  if (existing) {
+    if (!hasSseClientsForModel(modelEntry.id)) {
+      existing.scheduleIdleCleanup(Math.max(WATCHER_IDLE_MS, 15000));
+    }
+    return existing;
+  }
+
+  const watchers = new Set();
   let debounceTimer = null;
+  let verifyTimer = null;
+  let kinTimer = null;
+  let insertionTimer = null;
+  let printabilityTimer = null;
+  let idleTimer = null;
   let pendingRetry = 0;
+  let disposed = false;
+  const watchedTestsDirs = new Set();
+  const watchedRefDirs = new Set();
+
+  const registerWatcher = (w, onErr) => {
+    watchers.add(w);
+    w.on('error', () => {
+      watchers.delete(w);
+      try { w.close(); } catch {}
+      if (onErr) onErr();
+    });
+  };
+
+  const scheduleVerify = (delay = 220) => {
+    if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+    clearTimeout(verifyTimer);
+    verifyTimer = setTimeout(async () => {
+      verifyTimer = null;
+      if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+      try {
+        await syncVerifyToClients(modelEntry);
+      } catch (err) {
+        console.error('[viewer] verify sync error:', err.message);
+      }
+    }, delay);
+  };
+
+  const scheduleKinematics = (delay = 220) => {
+    if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+    clearTimeout(kinTimer);
+    kinTimer = setTimeout(async () => {
+      kinTimer = null;
+      if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+      try {
+        await syncKinematicsToClients(modelEntry);
+      } catch (err) {
+        console.error('[viewer] kinematics sync error:', err.message);
+      }
+    }, delay);
+  };
+
+  const scheduleInsertion = (delay = 220) => {
+    if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+    clearTimeout(insertionTimer);
+    insertionTimer = setTimeout(async () => {
+      insertionTimer = null;
+      if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+      try {
+        await syncInsertionToClients(modelEntry);
+      } catch (err) {
+        console.error('[viewer] insertion sync error:', err.message);
+      }
+    }, delay);
+  };
+
+  const schedulePrintability = (delay = 220) => {
+    if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+    clearTimeout(printabilityTimer);
+    printabilityTimer = setTimeout(async () => {
+      printabilityTimer = null;
+      if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+      try {
+        await syncPrintabilityToClients(modelEntry);
+      } catch (err) {
+        console.error('[viewer] printability sync error:', err.message);
+      }
+    }, delay);
+  };
+
+  const attachTestsWatcher = (dir) => {
+    if (disposed || !dir || watchedTestsDirs.has(dir) || !fs.existsSync(dir)) return;
+    try {
+      const wt = fs.watch(dir, (eventType, filename) => {
+        if (disposed) return;
+        if (!filename) {
+          scheduleVerify(220);
+          scheduleKinematics(220);
+          scheduleInsertion(220);
+          schedulePrintability(220);
+          return;
+        }
+        if (/^(common\.txt|touch\.txt|strand_contacts\.txt|clearance\.csv|joints\.(csv|json)|wrist_fit\.csv|apm_motion\.json)$/i.test(filename)) {
+          scheduleVerify(220);
+        }
+        if (/^(motor_axes\.h|envelope\.csv|grid\.csv|apm_motion\.json)$/i.test(filename)) {
+          scheduleKinematics(220);
+        }
+        if (/^insertion\.csv$/i.test(filename)) {
+          scheduleInsertion(220);
+        }
+        if (/^(print\.csv|SV06\.csv|slices\.txt|neptune_slices\.txt)$/i.test(filename)) {
+          schedulePrintability(220);
+        }
+      });
+      watchedTestsDirs.add(dir);
+      registerWatcher(wt, () => { watchedTestsDirs.delete(dir); });
+    } catch {}
+  };
+
+  const attachRefWatcher = (dir) => {
+    if (disposed || !dir || watchedRefDirs.has(dir) || !fs.existsSync(dir)) return;
+    try {
+      const wr = fs.watch(dir, (eventType, filename) => {
+        if (disposed) return;
+        if (!filename || /^(capstan|wrist_ropes|apm)\.json$/i.test(filename)) {
+          scheduleKinematics(200);
+        }
+      });
+      watchedRefDirs.add(dir);
+      registerWatcher(wr, () => { watchedRefDirs.delete(dir); });
+    } catch {}
+  };
 
   const scheduleScan = (reason, delay = 180) => {
+    if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(async () => {
+      debounceTimer = null;
+      if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
       try {
         await triggerModelRescan(modelEntry, reason);
         // If any files were still mid-write during a build, do one follow-up sweep
-        if (pendingRetry < 1 && reason === 'fs') {
+        if (!disposed && pendingRetry < 1 && reason === 'fs') {
           pendingRetry++;
           scheduleScan('fs-settle', 450);
         } else {
@@ -868,18 +1110,16 @@ function ensureModelWatcher(modelEntry, baseDir) {
   // Watch target mesh directory
   try {
     const w1 = fs.watch(baseDir, { recursive: true }, (eventType, filename) => {
-      if (!filename) return;
+      if (disposed || !filename) return;
       if (filename.startsWith('.')) return;
       scheduleScan('fs', 180);
     });
-    w1.on('error', () => {});
-    watchers.push(w1);
+    registerWatcher(w1);
   } catch (err) {
     // Fallback if recursive watch unsupported
     try {
-      const w1 = fs.watch(baseDir, () => scheduleScan('fs', 180));
-      w1.on('error', () => {});
-      watchers.push(w1);
+      const w1 = fs.watch(baseDir, () => { if (!disposed) scheduleScan('fs', 180); });
+      registerWatcher(w1);
     } catch {}
   }
 
@@ -888,44 +1128,94 @@ function ensureModelWatcher(modelEntry, baseDir) {
   if (parentDir && parentDir !== baseDir && fs.existsSync(parentDir)) {
     try {
       const w2 = fs.watch(parentDir, (eventType, filename) => {
-        if (!filename) return;
-        if (/^(parts\.txt|assemble\.tcl|manifest\.json)$/i.test(filename) || /\.(py|scad)$/i.test(filename)) {
+        if (disposed || !filename) return;
+        if (filename === 'tests') {
+          attachTestsWatcher(path.join(parentDir, 'tests'));
+          scheduleVerify(220);
+          scheduleKinematics(220);
+          scheduleInsertion(220);
+          schedulePrintability(220);
+          return;
+        }
+        if (filename === 'ref') {
+          attachRefWatcher(path.join(parentDir, 'ref'));
+          scheduleKinematics(220);
+          return;
+        }
+        if (/^(parts\.txt|assemble\.tcl|manifest\.json|BOM_hardware\.(csv|json))$/i.test(filename) || /\.(py|scad)$/i.test(filename)) {
           scheduleScan('meta', 250);
         }
       });
-      w2.on('error', () => {});
-      watchers.push(w2);
+      registerWatcher(w2);
     } catch {}
   }
 
-  // Watch parent/ref directory for kinematic JSON updates (capstan.json, wrist_ropes.json)
-  const refDir = path.join(parentDir, 'ref');
-  if (fs.existsSync(refDir)) {
-    try {
-      const w3 = fs.watch(refDir, (eventType, filename) => {
-        if (!filename) return;
-        if (/^(capstan|wrist_ropes)\.json$/i.test(filename)) {
-          scheduleScan('kinematics', 200);
-        }
-      });
-      w3.on('error', () => {});
-      watchers.push(w3);
-    } catch {}
+  // Watch tests/ directory for verification & kinematic output updates
+  attachTestsWatcher(path.join(baseDir, 'tests'));
+  if (parentDir && parentDir !== baseDir) {
+    attachTestsWatcher(path.join(parentDir, 'tests'));
+  }
+
+  // Watch ref/ directory for fallback kinematic JSON updates (capstan.json, wrist_ropes.json)
+  attachRefWatcher(path.join(baseDir, 'ref'));
+  if (parentDir && parentDir !== baseDir) {
+    attachRefWatcher(path.join(parentDir, 'ref'));
   }
 
   // Watch .git/HEAD & index or poll lightly every 3s for git status / atomic rename catches
   const timer = setInterval(async () => {
-    let hasClients = false;
-    for (const c of sseClients.values()) {
-      if (c.modelId === modelEntry.id) { hasClients = true; break; }
-    }
-    if (!hasClients) return;
+    if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
     try {
       await triggerModelRescan(modelEntry, 'poll');
     } catch {}
   }, 3000);
 
-  modelWatchers.set(modelEntry.id, { watchers, timer });
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    clearInterval(timer);
+    clearTimeout(debounceTimer);
+    clearTimeout(verifyTimer);
+    clearTimeout(kinTimer);
+    clearTimeout(insertionTimer);
+    clearTimeout(printabilityTimer);
+    clearTimeout(idleTimer);
+    for (const w of watchers) {
+      try { w.close(); } catch {}
+    }
+    watchers.clear();
+    watchedTestsDirs.clear();
+    watchedRefDirs.clear();
+    if (modelWatchers.get(modelEntry.id) === record) {
+      modelWatchers.delete(modelEntry.id);
+    }
+  };
+
+  const cancelIdleCleanup = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  };
+
+  const scheduleIdleCleanup = (delayMs = WATCHER_IDLE_MS) => {
+    if (disposed) return;
+    cancelIdleCleanup();
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (!hasSseClientsForModel(modelEntry.id)) {
+        dispose();
+      }
+    }, delayMs);
+    idleTimer.unref?.();
+  };
+
+  const record = { watchers, timer, dispose, scheduleIdleCleanup, cancelIdleCleanup };
+  modelWatchers.set(modelEntry.id, record);
+  if (!hasSseClientsForModel(modelEntry.id)) {
+    scheduleIdleCleanup(Math.max(WATCHER_IDLE_MS, 15000));
+  }
+  return record;
 }
 
 // HTTP helpers
@@ -1240,10 +1530,34 @@ function build3mfBuffer(meshItems) {
   ]);
 }
 
+// Mutating API calls (POST) can start builds or open local paths, so block cross-site requests:
+// a page on another origin can send "simple" text/plain POSTs without a CORS preflight, and DNS
+// rebinding can point a foreign hostname at 127.0.0.1. Require a JSON content type (forces a
+// preflight we never grant), a same-host Origin when one is sent, and a Host we actually serve.
+const TRUSTED_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+function rejectUntrustedMutation(req, res) {
+  const hostHeader = String(req.headers.host || '');
+  let hostname = '';
+  try { hostname = new URL(`http://${hostHeader}`).hostname; } catch {}
+  const hostOk = TRUSTED_HOSTNAMES.has(hostname) || (OPTS.host && hostname === OPTS.host);
+  const origin = req.headers.origin;
+  let originOk = true;
+  if (origin) {
+    try { originOk = new URL(origin).host === hostHeader; } catch { originOk = false; }
+  }
+  const ctype = String(req.headers['content-type'] || '').toLowerCase();
+  const jsonOk = ctype.startsWith('application/json');
+  if (hostOk && originOk && jsonOk) return false;
+  sendJson(res, 403, { error: 'Rejected: mutating requests must be same-origin JSON (Content-Type: application/json) to a loopback host' });
+  return true;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
+
+    if (req.method !== 'GET' && req.method !== 'HEAD' && pathname.startsWith('/api/') && rejectUntrustedMutation(req, res)) return;
 
     // 1. Health endpoint for detached daemon manager & monitoring
     if (pathname === '/api/health' && req.method === 'GET') {
@@ -1257,6 +1571,7 @@ const server = http.createServer(async (req, res) => {
         root: OPTS.root,
         uptimeSec: Math.round(process.uptime()),
         clients: sseClients.size,
+        watchers: modelWatchers.size,
       });
       return;
     }
@@ -1265,7 +1580,7 @@ const server = http.createServer(async (req, res) => {
     if (pathname.startsWith('/vendor/three/')) {
       const rel = pathname.slice('/vendor/three/'.length);
       const abs = path.resolve(THREE_DIR, rel);
-      if (!abs.startsWith(THREE_DIR)) {
+      if (abs !== THREE_DIR && !abs.startsWith(THREE_DIR + path.sep)) {
         res.writeHead(403); res.end('Forbidden'); return;
       }
       await serveStaticFile(res, abs, 'public, max-age=86400');
@@ -1333,19 +1648,6 @@ const server = http.createServer(async (req, res) => {
       if (!entry) { sendJson(res, 404, { error: 'No CAD models found in workspace' }); return; }
       const snap = await scanModel(entry);
       ensureModelWatcher(entry, snap.baseDir);
-      let kinematics = null;
-      try {
-        const parentDir = path.dirname(snap.baseDir);
-        const capPath = path.join(parentDir, 'ref', 'capstan.json');
-        const capstan = fs.existsSync(capPath) ? JSON.parse(await fsp.readFile(capPath, 'utf8')) : null;
-        const wristPath = path.join(parentDir, 'ref', 'wrist_ropes.json');
-        const wristRopes = fs.existsSync(wristPath) ? JSON.parse(await fsp.readFile(wristPath, 'utf8')) : null;
-        const groupNames = new Set(snap.groups.map(g => g.name));
-        const isDaedalusR8 = groupNames.has('Deck') && groupNames.has('Upper') && groupNames.has('Forearm') && groupNames.has('YawDrum');
-        if (isDaedalusR8 || capstan) {
-          kinematics = { type: isDaedalusR8 ? 'daedalus-r8' : 'daedalus', capstan, wristRopes };
-        }
-      } catch {}
       sendJson(res, 200, {
         modelId: snap.modelId,
         label: snap.label,
@@ -1357,8 +1659,111 @@ const server = http.createServer(async (req, res) => {
         scannedAt: snap.scannedAt,
         groups: snap.groups,
         parts: snap.parts.map(stripAbs),
-        kinematics,
+        bom: snap.bom,
+        kinematics: snap.kinematics,
       });
+      return;
+    }
+
+    // 4b. API: verification report (interferences, contacts, clearances, joints, wrist fit)
+    if (pathname === '/api/verify' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const entry = await resolveModelById(modelId);
+      if (!entry) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const report = await readVerificationReport(entry, OPTS.root);
+      sendJson(res, 200, report);
+      return;
+    }
+
+    // 4c. API: kinematics constants & envelope lookup (null for non-R8 models)
+    if (pathname === '/api/kinematics' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const entry = await resolveModelById(modelId);
+      if (!entry) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      let snap = modelSnapshots.get(entry.id);
+      if (!snap) snap = await scanModel(entry);
+      const kinematics = await readKinematics(entry, OPTS.root, {
+        groupNames: snap.groups.map(g => g.name),
+      });
+      snap.kinematics = kinematics;
+      sendJson(res, 200, kinematics);
+      return;
+    }
+
+    // 4d. API: fastener insertion axes, assembly stages & blockers (empty result for non-R8 models)
+    if (pathname === '/api/insertion' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const entry = await resolveModelById(modelId);
+      if (!entry) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const insertion = await readInsertionData(entry, OPTS.root);
+      sendJson(res, 200, insertion);
+      return;
+    }
+
+    // 4d2. API: printability metadata (print.csv, SV06.csv, slices.txt, neptune_slices.txt)
+    if (pathname === '/api/printability' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const entry = await resolveModelById(modelId);
+      if (!entry) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const printability = await readPrintabilityData(entry, OPTS.root);
+      sendJson(res, 200, printability);
+      return;
+    }
+
+    // 4e. API: live build status & whitelisted quick-rebuild runner (loopback-only)
+    if (pathname === '/api/build/status' && req.method === 'GET') {
+      await buildRunner.ready;
+      buildRunner.refreshExternalState();
+      sendJson(res, 200, buildRunner.getStatus());
+      return;
+    }
+
+    if (pathname === '/api/build' && req.method === 'POST') {
+      let body;
+      try {
+        body = await readBodyJson(req);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid JSON body' });
+        return;
+      }
+      await buildRunner.ready;
+      let validPartNames = null;
+      if (body && body.mode === 'parts') {
+        const modelId = (typeof body.modelId === 'string' && body.modelId)
+          || (typeof body.model === 'string' && body.model)
+          || '';
+        const entry = await resolveModelById(modelId);
+        if (!entry) {
+          sendJson(res, 400, { error: 'No loaded model available to validate part names' });
+          return;
+        }
+        let snap = modelSnapshots.get(entry.id);
+        if (!snap) snap = await scanModel(entry);
+        validPartNames = new Set(snap.parts.map((p) => p.name));
+        if (validPartNames.size === 0) {
+          sendJson(res, 400, { error: 'Current model has no parts to rebuild' });
+          return;
+        }
+      }
+      const result = buildRunner.startBuild(
+        { mode: body?.mode, parts: body?.parts },
+        { validPartNames },
+      );
+      if (!result.ok) {
+        sendJson(res, result.status || 400, { error: result.error });
+        return;
+      }
+      sendJson(res, result.status || 202, result.build);
+      return;
+    }
+
+    if (pathname === '/api/build/cancel' && req.method === 'POST') {
+      const result = buildRunner.cancelBuild();
+      if (!result.ok) {
+        sendJson(res, result.status || 409, { error: result.error });
+        return;
+      }
+      sendJson(res, 200, { ok: true, cancelling: true });
       return;
     }
 
@@ -1408,6 +1813,14 @@ const server = http.createServer(async (req, res) => {
         });
       }
       if (resolved.length === 0) { sendJson(res, 404, { error: 'Selected parts not found' }); return; }
+      const anyNonStl = resolved.some(r => path.extname(r.absPath).toLowerCase() !== '.stl');
+      if (anyNonStl) {
+        sendJson(res, 415, { error: 'Non-STL source mesh; use client-side STL export' });
+        return;
+      }
+      const allBedOriented = resolved.every(r => r.alreadyBedOriented);
+      const anyBedOriented = resolved.some(r => r.alreadyBedOriented);
+      const orientTag = allBedOriented ? 'print' : (anyBedOriented ? 'mixed' : 'assembly');
       const baseName = resolved.length === 1
         ? resolved[0].name.replace(/[^a-zA-Z0-9._-]/g, '_')
         : `${resolved[0].name.replace(/[^a-zA-Z0-9._-]/g, '_')}_plus_${resolved.length - 1}`;
@@ -1423,6 +1836,7 @@ const server = http.createServer(async (req, res) => {
           'Content-Type': 'application/vnd.ms-package.3dmanufacturing-3dmodel+xml',
           'Content-Disposition': `attachment; filename="${baseName}.3mf"`,
           'Content-Length': outBuf.length,
+          'X-Export-Oriented': orientTag,
           'Cache-Control': 'no-store',
         });
         res.end(outBuf);
@@ -1444,6 +1858,7 @@ const server = http.createServer(async (req, res) => {
         'Content-Type': 'application/octet-stream',
         'Content-Disposition': `attachment; filename="${baseName}.stl"`,
         'Content-Length': outBuf.length,
+        'X-Export-Oriented': orientTag,
         'Cache-Control': 'no-store',
       });
       res.end(outBuf);
@@ -1486,10 +1901,20 @@ const server = http.createServer(async (req, res) => {
       const modelId = url.searchParams.get('model') || '';
       const entry = await resolveModelById(modelId);
       if (!entry) { res.writeHead(404); res.end('Model not found'); return; }
-      let snap = modelSnapshots.get(entry.id);
-      if (!snap) snap = await scanModel(entry);
+      let snap = await scanModel(entry);
       ensureModelWatcher(entry, snap.baseDir);
+      cancelWatcherCleanup(entry.id);
 
+      const verifyReport = await readVerificationReport(entry, OPTS.root);
+      const insertionData = await readInsertionData(entry, OPTS.root);
+      const printabilityData = await readPrintabilityData(entry, OPTS.root);
+      await buildRunner.ready;
+      if (req.destroyed || res.writableEnded) {
+        scheduleWatcherCleanup(entry.id);
+        return;
+      }
+      // Pick up a watcher rescan that finished while reading reports.
+      snap = modelSnapshots.get(entry.id) || snap;
       const clientId = nextClientId++;
       res.writeHead(200, {
         'Content-Type': 'text/event-stream',
@@ -1497,9 +1922,20 @@ const server = http.createServer(async (req, res) => {
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
-      res.write(`event: connected\ndata: ${JSON.stringify({ modelId: entry.id, revision: snap.revision, time: Date.now() })}\n\n`);
+      res.write(`event: connected\ndata: ${JSON.stringify({ modelId: entry.id, revision: snap.revision, time: Date.now(), bom: snap.bom, kinematics: snap.kinematics, parts: snap.parts.map(stripAbs), groups: snap.groups })}\n\n`);
+      res.write(`event: build_status\ndata: ${JSON.stringify(buildRunner.getStatus())}\n\n`);
 
-      sseClients.set(clientId, { res, modelId: entry.id });
+      sseClients.set(clientId, {
+        res,
+        modelId: entry.id,
+        snapshot: snap,
+        bomRevision: snap.bom?.revision,
+        verifyRevision: verifyReport.revision,
+        kinematicsRevision: snap.kinematics?.revision ?? null,
+        insertionRevision: insertionData?.revision ?? 'empty',
+        printabilityRevision: printabilityData?.revision ?? 'empty',
+      });
+      cancelWatcherCleanup(entry.id);
       const hb = setInterval(() => {
         try { res.write(': heartbeat\n\n'); } catch {}
       }, 20000);
@@ -1507,6 +1943,7 @@ const server = http.createServer(async (req, res) => {
       req.on('close', () => {
         clearInterval(hb);
         sseClients.delete(clientId);
+        scheduleWatcherCleanup(entry.id);
       });
       return;
     }
@@ -1514,7 +1951,7 @@ const server = http.createServer(async (req, res) => {
     // 8. Static frontend files
     const reqFile = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
     const staticAbs = path.resolve(PUBLIC_DIR, reqFile);
-    if (!staticAbs.startsWith(PUBLIC_DIR)) {
+    if (staticAbs !== PUBLIC_DIR && !staticAbs.startsWith(PUBLIC_DIR + path.sep)) {
       res.writeHead(403); res.end('Forbidden'); return;
     }
     await serveStaticFile(res, staticAbs, 'no-cache');
@@ -1536,9 +1973,9 @@ server.listen(OPTS.port, OPTS.host, async () => {
 
 function shutdown(sig) {
   console.log(`[cad-ide] received ${sig}, shutting down cleanly...`);
-  for (const { watchers, timer } of modelWatchers.values()) {
-    clearInterval(timer);
-    for (const w of watchers) { try { w.close(); } catch {} }
+  buildRunner.dispose();
+  for (const watcherEntry of Array.from(modelWatchers.values())) {
+    watcherEntry.dispose();
   }
   modelWatchers.clear();
   for (const client of sseClients.values()) {
