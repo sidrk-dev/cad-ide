@@ -17,6 +17,7 @@ import {
   normalizePose,
 } from './kinematics.js';
 import { SelectionOrbit } from './selection-orbit.js';
+import { createPartStudio } from './part-studio.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
@@ -255,10 +256,15 @@ const ghostPoseGroups = new Map(); // groupIndex (0..16) -> THREE.Group
 let currentPoseMatrices = null;
 const showCords = document.getElementById('show-cords');
 const cords = createCordOverlay(scene, document.getElementById('pose-cords'), showCords);
+const showWires = document.getElementById('show-wires');
+const wiring = createCordOverlay(scene, document.getElementById('pose-wires'), showWires,
+  document.getElementById('wire-fit'));
 function refreshCords() {
+  wiring.update(state.pose, state.kinematics?.constants, currentPoseMatrices);
   cords.update(state.pose, state.kinematics?.constants, currentPoseMatrices);
 }
 showCords.addEventListener('change', refreshCords);
+showWires.addEventListener('change', refreshCords);
 
 function getPoseGroup(groupIndex, isGhost = false) {
   const key = Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 17 ? groupIndex : -1;
@@ -738,6 +744,7 @@ function removePartRecord(partId) {
   state.selectedIds.delete(partId);
   state.liveModifiedIds.delete(partId);
   state.liveAddedIds.delete(partId);
+  partStudio?.onPartsChanged();
 }
 
 function clearScene() {
@@ -898,6 +905,7 @@ function updateSelectionBox() {
 let explodeCtrl = null;
 let printabilityCtrl = null;
 let partIdentityCtrl = null;
+let partStudio = null;
 let posePanel = null;
 let commandPalette = null;
 let loadSeq = 0;
@@ -1571,17 +1579,20 @@ function fitBox(box, preset = 'iso', animate = true) {
 }
 
 function fitCamera(preset = 'iso', animate = true) {
+  // In Part view, presets frame the single part instead of the assembly.
+  const bounds = partStudio?.isPartView() ? (partStudio.partBox() || state.bounds) : state.bounds;
   if (preset === 'fit') {
     const dir = activeCamera.position.clone().sub(controls.target).normalize();
     const sphere = new THREE.Sphere();
-    state.bounds.getBoundingSphere(sphere);
+    bounds.getBoundingSphere(sphere);
     const r = Math.max(sphere.radius, 8);
     const dist = (r / Math.sin(THREE.MathUtils.degToRad(perspCamera.fov) / 2)) * 1.12;
-    const toPos = state.center.clone().addScaledVector(dir, dist);
-    animateCameraTo(toPos, state.center, r * 1.2, animate);
+    const center = bounds.getCenter(new THREE.Vector3());
+    const toPos = center.clone().addScaledVector(dir, dist);
+    animateCameraTo(toPos, center, r * 1.2, animate);
     return;
   }
-  fitBox(state.bounds, preset, animate);
+  fitBox(bounds, preset, animate);
 }
 
 function focusPartIds(ids) {
@@ -1669,6 +1680,7 @@ function updateClippingPlanes() {
 
   const active = getActiveClipPlanes();
   cords.clip(active);
+  wiring.clip(active);
   for (const rec of state.parts.values()) {
     rec.material.clippingPlanes = active;
     if (rec.edges) rec.edges.material.clippingPlanes = active;
@@ -1746,6 +1758,7 @@ function pickAtClient(clientX, clientY) {
         point: hit.point.clone(),
         distance: hit.distance,
         faceNormal: hit.face ? hit.face.normal.clone() : null,
+        faceIndex: hit.faceIndex ?? null,
       };
     }
   }
@@ -2369,6 +2382,10 @@ function buildPromptText() {
   const modelLabel = state.currentModelMeta?.label || 'current model';
   const lines = [`CAD Change Request (model: \`${modelLabel}\`):`];
   for (const r of state.requests) {
+    if (r.kind === 'sketch') {
+      lines.push(`- ${r.promptText}`);
+      continue;
+    }
     const meta = [`group: \`${r.group}\``];
     if (r.source) meta.push(`src: \`${r.source}\``);
     meta.push(`size: ${r.bboxText}`);
@@ -2409,7 +2426,9 @@ function renderRequestsPanel() {
         }
       });
       card.querySelector('.req-note').textContent = r.note;
-      card.querySelector('.req-meta').textContent = [r.group, r.source, r.point, r.sectionText].filter(Boolean).join(' · ');
+      card.querySelector('.req-meta').textContent = r.kind === 'sketch'
+        ? [`✏ sketch "${r.sketchName}"`, r.files?.json].filter(Boolean).join(' · ')
+        : [r.group, r.source, r.point, r.sectionText].filter(Boolean).join(' · ');
       card.querySelector('button').addEventListener('click', () => {
         state.requests = state.requests.filter(x => x.uid !== r.uid);
         renderRequestsPanel();
@@ -3082,6 +3101,11 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
+  if (e.key === 'Tab' && !e.shiftKey) {
+    e.preventDefault();
+    partStudio?.toggle();
+    return;
+  }
   if (e.key === '/') {
     e.preventDefault();
     if (document.getElementById('left-tab-bom').classList.contains('active')) hardwarePanel.focus();
@@ -3266,6 +3290,7 @@ function animate() {
   }
 
   cords.display((explodeCtrl?.getFactor() ?? 0) > 0);
+  wiring.display((explodeCtrl?.getFactor() ?? 0) > 0);
   renderer.render(scene, activeCamera);
   printabilityCtrl?.updateHudPositions(activeCamera, viewportWrap);
   drawTriad();
@@ -3478,11 +3503,60 @@ const viewerApi = {
   onSelectionChanged: (cb) => { selectionChangedListeners.add(cb); return () => selectionChangedListeners.delete(cb); },
   onBuildStatus: (cb) => { buildStatusListeners.add(cb); return () => buildStatusListeners.delete(cb); },
   showToast: (msg, action = null) => showToast(msg, action),
+  setCordRadius(r) { cords.setRadius(r); refreshCords(); },
+  setCordColors(map) { cords.setColors(map); refreshCords(); },
+  setRenderMode: (mode) => setRenderMode(mode),
+  // World mm -> viewport CSS pixels [x, y, depth] for the current camera (overlay drawing).
+  project(points) {
+    const r = renderer.domElement.getBoundingClientRect();
+    activeCamera.updateMatrixWorld();
+    return Array.from(points || []).map((p) => {
+      const v = new THREE.Vector3(...p).project(activeCamera);
+      return [r.left + (v.x + 1) / 2 * r.width, r.top + (1 - v.y) / 2 * r.height, v.z];
+    });
+  },
 };
+// Automation hook for headless scripts (frame-by-frame pose renders, screenshots).
+window.cadIde = viewerApi;
+// Scripted renders (viewer/scripts/reels) reach the scene for shadows and lighting.
+viewerApi.internals = { THREE, renderer, scene, keyLight, fillLight, rimLight, hemiLight, getGrid: () => gridHelper, getCamera: () => activeCamera };
 
 explodeCtrl = createExplodeController(viewerApi);
 printabilityCtrl = createPrintabilityController(viewerApi);
 partIdentityCtrl = createPartIdentityController(viewerApi);
+partStudio = createPartStudio({
+  THREE,
+  state,
+  canvas,
+  viewportWrap,
+  controls,
+  renderer,
+  getCamera: () => activeCamera,
+  getOrthoHalfH: () => (orthoCamera.top - orthoCamera.bottom) / (2 * orthoCamera.zoom),
+  renderNow: () => renderer.render(scene, activeCamera),
+  pickAtClient,
+  setProjection,
+  animateCameraTo,
+  applyAllVisuals,
+  renderPartsTree,
+  selectPart: (id, opts) => selectPart(id, opts),
+  showToast,
+  copyText,
+  setClickPinVisible: (v) => { clickPin.visible = v; },
+  getExplode: () => explodeCtrl?.getFactor() ?? 0,
+  setExplode: (f) => explodeCtrl?.setFactor(f),
+  addSketchRequest(req) {
+    state.requests.push({
+      uid: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
+      kind: 'sketch',
+      ...req,
+    });
+    renderRequestsPanel();
+    switchRightTab('requests');
+  },
+});
+viewerApi.partStudio = partStudio;
+document.getElementById('btn-hud-part-view')?.addEventListener('click', () => partStudio.toggle());
 const bookmarks = createBookmarksController(viewerApi);
 const verifyPanel = createVerifyPanel(viewerApi);
 posePanel = createPosePanel(viewerApi);

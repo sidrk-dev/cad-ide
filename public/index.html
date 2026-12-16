@@ -337,6 +337,7 @@
           <span class="sel-hud-name" id="sel-hud-name"></span>
           <span class="sel-hud-hw hidden" id="sel-hud-hw"></span>
           <span class="sel-hud-sep" aria-hidden="true"></span>
+          <button id="btn-hud-part-view" class="chrome-btn small" title="Open this part alone to sketch on its faces (Tab)">✏ Part view <kbd>Tab</kbd></button>
           <button id="btn-hud-export-stl" class="primary-btn small" title="Download exportable .stl immediately (E)">
             <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8M4.75 7.5 8 10.75 11.25 7.5M2.5 13h11"/></svg>
             export .stl
@@ -544,6 +545,12 @@
             <div class="cord-key"><span>Shoulder and elbow</span><span>Pitch</span><span>Yaw</span></div>
           </div>
 
+          <div class="cord-panel" id="pose-wires" hidden>
+            <label><input type="checkbox" id="show-wires"> Electrical wiring</label>
+            <div class="cord-key wire-key"><span>Power</span><span>Sensors &amp; data</span></div>
+            <output id="wire-fit" hidden></output>
+          </div>
+
           <div id="pose-env-card" class="pose-env-card status-neutral" role="status" aria-live="polite">
             <div class="pose-env-head">
               <span id="pose-env-pill" class="pose-env-pill">CLEAR</span>
@@ -729,6 +736,14 @@
           <div><kbd>R</kbd></div><div>Toggle live build status &amp; quick-rebuild drawer</div>
           <div><kbd>/</kbd></div><div>Filter parts tree</div>
           <div><kbd>[</kbd> / <kbd>]</kbd></div><div>Collapse / expand left or right panel</div>
+          <div><kbd>Tab</kbd></div><div>Switch between the assembly and Part view of the selected part</div>
+          <div><kbd>Shift+S</kbd> / <kbd>Double-Click</kbd> face</div><div>Part view: sketch on the selected / double-clicked flat face · <kbd>Shift+H</kbd> hide sketches</div>
+          <div><kbd>L</kbd> <kbd>Shift+A</kbd> <kbd>A</kbd> <kbd>C</kbd> <kbd>R</kbd> <kbd>G</kbd> <kbd>Shift+S</kbd></div><div>Sketch (Onshape keys): line · tangent arc · 3-point arc · circle · center rectangle · corner rectangle · point</div>
+          <div><kbd>Q</kbd> <kbd>Shift+F</kbd> <kbd>U</kbd> <kbd>M</kbd> <kbd>X</kbd> <kbd>O</kbd></div><div>Sketch: construction · fillet · use face edges · trim · extend · offset</div>
+          <div><kbd>D</kbd> <kbd>I</kbd> <kbd>Shift+O</kbd> <kbd>B</kbd> <kbd>T</kbd> <kbd>H</kbd> <kbd>V</kbd></div><div>Sketch: dimension · coincident · concentric · parallel · tangent · horizontal · vertical</div>
+          <div><kbd>Shift+L</kbd> <kbd>E</kbd> <kbd>Shift+M</kbd> <kbd>Shift+K</kbd> <kbd>Shift+Q</kbd> <kbd>Shift+J</kbd></div><div>Sketch: perpendicular · equal · midpoint · normal · symmetric · fix</div>
+          <div><kbd>S</kbd> / <kbd>N</kbd> / <kbd>F</kbd> / <kbd>Shift</kbd></div><div>Sketch: shortcut toolbar at cursor · view normal (again flips) · fit · hold while drawing to skip inferences · hold alone to show all constraints</div>
+          <div><kbd>Enter</kbd> / <kbd>Esc</kbd> / <kbd>Space</kbd> / <kbd>Shift+/</kbd></div><div>Sketch: finish · exit tool · deselect · all sketch shortcuts</div>
         </div>
       </div>
       <div class="modal-foot">

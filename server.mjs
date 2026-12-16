@@ -33,7 +33,7 @@ process.on('unhandledRejection', (err) => {
 const MESH_EXTS = new Set(['.stl', '.obj', '.glb', '.gltf', '.ply', '.3mf']);
 const STEP_EXTS = new Set(['.step', '.stp']);
 const SKIP_DIRS = new Set([
-  'node_modules', '.git', '__pycache__', '.viewer_cache', 'viewer',
+  'node_modules', '.git', '__pycache__', '.viewer_cache', '.cad-ide', 'viewer',
   'checks', 'mesh3', 'deps', 'libs', '.venv', 'venv', '.agents', '.aws', '.codex',
   'images', 'plates', 'renders', 'tests', 'coupons', 'EncoderBus'
 ]);
@@ -1245,12 +1245,12 @@ function sendJson(res, status, obj) {
   res.end(body);
 }
 
-async function readBodyJson(req) {
+async function readBodyJson(req, limit = 1024 * 1024) {
   const chunks = [];
   let total = 0;
   for await (const chunk of req) {
     total += chunk.length;
-    if (total > 1024 * 1024) throw new Error('Body too large');
+    if (total > limit) throw new Error('Body too large');
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
@@ -1535,6 +1535,39 @@ function build3mfBuffer(meshItems) {
 // rebinding can point a foreign hostname at 127.0.0.1. Require a JSON content type (forces a
 // preflight we never grant), a same-host Origin when one is sent, and a Host we actually serve.
 const TRUSTED_HOSTNAMES = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
+function sketchSlug(text, fallback) {
+  const slug = String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  return slug || fallback;
+}
+
+async function saveSketchFiles(body) {
+  const dir = path.join(OPTS.root, '.cad-ide', 'sketches');
+  await fsp.mkdir(dir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\..+$/, '').replace('T', '-');
+  const base = `${sketchSlug(body.part, 'part')}--${sketchSlug(body.name, 'sketch')}--${stamp}`;
+  const rel = (f) => path.relative(OPTS.root, path.join(dir, f)).split(path.sep).join('/');
+  const out = { dir: rel(''), json: rel(`${base}.json`), svg: null, png: null, guide: null };
+  // Keep a copy of the agent guide next to the sketches so the prompt can point at it.
+  try {
+    const guide = await fsp.readFile(path.join(__dirname, 'docs', 'sketches-for-agents.md'), 'utf8');
+    const dest = path.join(dir, 'README.md');
+    const cur = await fsp.readFile(dest, 'utf8').catch(() => null);
+    if (cur !== guide) await fsp.writeFile(dest, guide);
+    out.guide = rel('README.md');
+  } catch { /* guide is optional */ }
+  await fsp.writeFile(path.join(dir, `${base}.json`), `${JSON.stringify(body.json, null, 2)}\n`);
+  if (typeof body.svg === 'string' && body.svg.startsWith('<svg')) {
+    await fsp.writeFile(path.join(dir, `${base}.svg`), body.svg);
+    out.svg = rel(`${base}.svg`);
+  }
+  const m = typeof body.png === 'string' ? body.png.match(/^data:image\/png;base64,([A-Za-z0-9+/=]+)$/) : null;
+  if (m) {
+    await fsp.writeFile(path.join(dir, `${base}.png`), Buffer.from(m[1], 'base64'));
+    out.png = rel(`${base}.png`);
+  }
+  return out;
+}
+
 function rejectUntrustedMutation(req, res) {
   const hostHeader = String(req.headers.host || '');
   let hostname = '';
@@ -1638,6 +1671,18 @@ const server = http.createServer(async (req, res) => {
       const snap = await scanModel(entry);
       ensureModelWatcher(entry, snap.baseDir);
       sendJson(res, 200, { model: entry, partCount: snap.parts.length });
+      return;
+    }
+
+    // Sketch hand-off: save a Part Studio sketch (JSON + SVG + PNG) under
+    // <root>/.cad-ide/sketches/ so a coding agent can read it.
+    if (pathname === '/api/sketches' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req, 24 * 1024 * 1024); }
+      catch (err) { sendJson(res, 413, { error: err.message }); return; }
+      if (!body || typeof body.json !== 'object' || body.json === null) { sendJson(res, 400, { error: 'json sketch payload required' }); return; }
+      const result = await saveSketchFiles(body);
+      sendJson(res, 200, result);
       return;
     }
 

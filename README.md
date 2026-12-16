@@ -175,6 +175,22 @@ Selecting any printed part present in `tests/print.csv` reveals a **Print** card
 - **Command Palette actions**: `Print: toggle overhang view`, `Print: wall probe`, and `Print: select plate siblings`.
 - **API & live updates**: `GET /api/printability?model=<id>` returns `{ available, byPart, plates, plateOrder, sliceProfilesAvailable, revision }` with workspace containment (empty for non-R8 models). Edits to `tests/print.csv`, `tests/SV06.csv`, `tests/slices.txt`, or `tests/neptune_slices.txt` stream debounced SSE `printability_changed` events.
 
+## Part View & Face Sketches for Agents
+
+Select a part and press **`Tab`** to switch from the assembly to a single-part view (press `Tab` again, or click **Assembly** in the pill at the top, to go back with your previous visibility and camera restored).
+
+In part view, hover a part to see its flat faces highlighted; click one to select it and press **`Shift+S`** (Onshape's "new sketch" key; plain `S` works too) or double-click the face to start a sketch on it. The camera turns to look straight at the face (orthographic), the face outline becomes reference geometry you can snap, dimension and constrain to, and an Onshape-style sketcher appears. Tools, shortcuts, colours and behaviour follow Onshape's sketcher:
+
+- **Sketch tools:** line chains (`L`; click-click or click-drag, hover back over the end point or press `Shift+A` mid-chain for a tangent arc), tangent arc (`Shift+A`), 3-point arc (`A`), center-point arc, center circle (`C`), 3-point circle, center rectangle (`R`), corner rectangle (`G`; hold `Alt` for a square), inscribed polygon, slot, spline, point (`Shift+S`) and text notes for the agent. `Q` toggles construction geometry (selected entities, or the mode for new ones).
+- **Modify:** sketch fillet (`Shift+F`), Use / project face edges (`U`), trim (`M`; drag across to trim many), extend (`X`), offset (`O`), mirror.
+- **Dimension (`D`):** pick a line, circle (Ø), arc (R), two points, a point and a line, or two lines (angle). Face edges, face corners and hole centers count, so you can dimension straight to the part; move the cursor to choose horizontal / vertical / aligned (or the angle quadrant), click to place, type the value. Values accept expressions (`25.4/2`, `0.5in`); negative values flip direction; a dimension that would over-define the sketch becomes driven and is shown in parentheses. Double-click a dimension to edit it, drag it to move it. Right after drawing a line, circle, arc or rectangle you can just type its size and press Enter (rectangle: width, Enter, height, Enter).
+- **Constraints:** coincident (`I`), concentric (`Shift+O`), parallel (`B`), tangent (`T`), horizontal (`H`), vertical (`V`), perpendicular (`Shift+L`), equal (`E`), midpoint (`Shift+M`), normal (`Shift+K`), symmetric (`Shift+Q`) and fix (`Shift+J`). Pre-select geometry and press the key to apply at once, or pick the tool first and keep clicking pairs. With a selection, the constraints that fit it get an amber underline and are listed in the status bar; hovering one shows a dashed preview of the result before you click. Constraint icons stay out of the way: small grey glyphs only for what you hover or select (hold `Shift` on its own for a moment, or tick *Constraints*, to see them all; conflicts always show in red). Click an icon and press `Delete` to remove it.
+- **Solver and colours:** a minimum-movement Gauss-Newton solver keeps every constraint satisfied while you drag. Geometry is blue while it can still move, black once fully defined, and red if it conflicts; the card shows the remaining degrees of freedom. Closed profiles get a light fill.
+- **Inferences (auto-constraints):** snaps to points (coincident), face corners, edge midpoints and hole / arc centers (all fixed to the part), curves (point-on), horizontal / vertical, parallel / perpendicular to lines you hover, tangent to circles and arcs (sketch or face holes) while drawing a line, and tangent when a line leaves an arc. Dotted alignment lines appear for nearby points; aligning with the origin, a face corner or a hole center also adds the H / V constraint, which ties the sketch to the part. Hold `Shift` to draw without inferences.
+- **Selection and view:** window-select left→right (fully inside) or right→left (crossing), `Space` deselects, `Delete` deletes, `Ctrl+Z` / `Ctrl+Y`. `S` opens a shortcut toolbar at the cursor, `Shift+/` lists every sketch key, `N` views normal to the sketch (again: from the other side), `F` fits, middle-drag orbits, right-drag pans. `Enter` (or ✓) finishes the sketch. In part view, `Shift+H` hides or shows finished sketches.
+
+Describe what you want in the sketch card, then click **Send to agent**. CAD IDE writes three files under `<root>/.cad-ide/sketches/`: a `.json` with the plane frame (origin, u, v, normal in the part's mesh/STL frame), every point in both sketch and 3D part coordinates, entities, constraints and dimensions; a clean `.svg` drawing in millimetres; and a `.png` screenshot. It also keeps a copy of the agent guide ([`docs/sketches-for-agents.md`](docs/sketches-for-agents.md)) as `.cad-ide/sketches/README.md`, and queues a request in the **Requests** tab whose copied prompt lists the file paths, the guide, the plane mapping and a readable summary (e.g. `rectangle 30 × 35 mm, corners (-35, -15)–(-5, 20)`). Finished sketches stay with the part (browser local storage) and are drawn on it in part view, where you can reopen them to edit.
+
 ## Keyboard Shortcuts
 
 | Key | Action | Key | Action |
@@ -190,7 +206,8 @@ Selecting any printed part present in `tests/print.csv` reveals a **Print** card
 | `I` | Isolate selection | `H` / `A` | Hide selection / Show all |
 | `R` | Toggle Build status drawer | `/` | Search parts |
 | `T` | Toggle Light / Dark theme | `1`–`9` / `Shift+1`–`9` | Apply / save view bookmark slot |
-| `[` / `]` | Toggle Left / Right panels | | |
+| `[` / `]` | Toggle Left / Right panels | `Tab` | Assembly ⇄ Part view |
+| `Shift+S` (part view) | Sketch on selected face | `L` `R` `G` `C` `A` `D` (sketch) | Line · Center rect · Corner rect · Circle · Arc · Dimension (Onshape keys) |
 
 ---
 

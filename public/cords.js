@@ -72,9 +72,41 @@ const colors = {
   Pitch: new Color(0x0cc7ad), Yaw: new Color(0x4294ff), Tool: new Color(0x4294ff),
 };
 
+const wireColors = { Power: new Color(0xff5661), Signal: new Color(0xae84ff) };
+
+// Each arc belongs to the link before its own joint. Its two ends must
+// follow the fixed cable paths attached to the parent and child frames.
+export function wiringPaths(pose, c, frames) {
+  if (!c?.wiring || !frames) return [];
+  const angles = { ...pose, u: deriveU(pose) };
+  return c.wiring.spans.map(span => {
+    const {paths, axis, start, group} = span;
+    const k = axis ? Math.max(0,Math.min(paths.length-1,(angles[axis]-start)/c.wiring.step)) : 0;
+    const a = paths[Math.floor(k)], b = paths[Math.ceil(k)], t = k-Math.floor(k);
+    const points = [];
+    const coord = j => a[j] + t*(b[j]-a[j]);
+    for (let j=0; j<a.length; j+=3) {
+      points.push(new Vector3(coord(j),coord(j+1),coord(j+2)).applyMatrix4(frames[group]));
+    }
+    return {lane:span.lane, name:span.name, reserve:span.reserve, radius:span.radius, points, color:wireColors[span.lane]};
+  });
+}
+
+export function worktopClearance(paths, height) {
+  let worst = {margin: Infinity};
+  for (const path of paths) {
+    const required = path.reserve;
+    for (const point of path.points) {
+      const gap = point.z - path.radius - height;
+      if (gap-required < worst.margin) worst = {lane:path.lane, name:path.name, gap, margin:gap-required};
+    }
+  }
+  return worst;
+}
+
 // Render nominal Ø2 mm cords in one draw. Keep them out of part picking,
 // measurements, counts and CAD exports. Reuse buffers across animation frames.
-export function createCordOverlay(scene, panel, checkbox) {
+export function createCordOverlay(scene, panel, checkbox, wireNote = null) {
   const mesh = new InstancedMesh(new CylinderGeometry(1, 1, 1, 8, 1, true), new MeshBasicMaterial(), 4096);
   mesh.visible = false;
   mesh.frustumCulled = false;
@@ -84,23 +116,35 @@ export function createCordOverlay(scene, panel, checkbox) {
   const dir = new Vector3(), mid = new Vector3(), scale = new Vector3(1,1,1);
   const turn = new Quaternion(), matrix = new Matrix4();
   let ready = false;
+  let radius = 1;
+  let overrides = {};
 
   function update(pose, constants, frames) {
     ready = false;
     mesh.visible = false;
-    panel.hidden = !constants?.cords;
+    panel.hidden = !(wireNote ? constants?.wiring : constants?.cords);
+    if (wireNote) wireNote.hidden = true;
     if (panel.hidden || !checkbox.checked || !frames) return;
-    const paths = cablePaths(pose, constants, frames);
+    const runs = wireNote ? wiringPaths(pose, constants, frames) :
+      Object.entries(cablePaths(pose, constants, frames)).map(([key, points]) =>
+        ({points, color:overrides[key] || colors[key.slice(0,-1)], radius}));
+    if (wireNote) {
+      const {name, gap, margin} = worktopClearance(runs, constants.wiring.worktop);
+      // Round the preview conservatively. The offline sweep uses the full curves.
+      const near = margin < .25;
+      wireNote.classList.toggle('tight', near);
+      wireNote.textContent = (near ? 'Worktop clearance low · ' : 'Worktop gap ≈ ') +
+        gap.toFixed(1) + ' mm · ' + name;
+    }
     let n = 0;
-    for (const [key, points] of Object.entries(paths)) {
-      const color = colors[key.slice(0,-1)];
+    for (const {points, color, radius:width} of runs) {
       for (let i=1; i<points.length; i++) {
         const a = points[i-1], b = points[i];
         dir.subVectors(b, a);
         const length = dir.length();
         if (!Number.isFinite(length) || n >= mesh.instanceMatrix.count) return;
         if (length < 1e-6) continue;
-        scale.y = length;
+        scale.set(width, length, width);
         turn.setFromUnitVectors(dy, dir.normalize());
         mid.lerpVectors(a, b, .5);
         mesh.setMatrixAt(n, matrix.compose(mid, turn, scale));
@@ -114,12 +158,19 @@ export function createCordOverlay(scene, panel, checkbox) {
   }
   return {
     update,
+    // Display-only thickness (mm radius) for presentations; the nominal cord is Ø2.
+    setRadius(r) { radius = Number.isFinite(r) && r > 0 ? r : 1; },
+    // Display-only colour per route, e.g. { 'Pitch+': '#e5484d' }; {} restores the defaults.
+    setColors(map) { overrides = Object.fromEntries(Object.entries(map || {}).map(([k, v]) => [k, new Color(v)])); },
     clip(planes) { mesh.material.clippingPlanes = planes; },
     display(exploded) {
       mesh.visible = ready && !exploded;
+      if (wireNote) wireNote.hidden = !mesh.visible;
       if (checkbox.disabled === exploded && panel.title) return;
       checkbox.disabled = exploded;
-      panel.title = exploded ? 'Reset explode to see the assembled cables' : 'Exposed 2 mm cable paths, with reel windings hidden';
+      panel.title = exploded ? 'Reset explode to see the assembled cables' :
+        wireNote ? 'Preview of the electrical bundle envelopes at zero base yaw. The gap is to the worktop only.' :
+          'Exposed 2 mm cable paths, with reel windings hidden';
     },
   };
 }

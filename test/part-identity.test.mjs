@@ -251,8 +251,12 @@ test('real R8/BOM_hardware.json maps key example parts accurately when present',
 
   const stud = describePart({ name: 'ProximalStud0', materialCode: 'M' }, index);
   assert.equal(stud.kind, 'hardware');
-  assert.equal(stud.title, '#8-32 threaded rod, cut to 178.45 mm');
-  assert.equal(stud.countInBuild, 7);
+  const rods = fs.readFileSync(path.join(path.dirname(bomPath), 'Stud_schedule.csv'), 'utf8')
+    .trim().split(/\r?\n/).slice(1).map(row => row.split(','));
+  const [, thread, , length] = rods.find(([part]) => part === 'ProximalStud0');
+  assert.ok(Number(length) > 0);
+  assert.equal(stud.title, `${thread} threaded rod, cut to ${length} mm`);
+  assert.equal(stud.countInBuild, rods.filter(([,t,,cut]) => t === thread && length === cut).length);
 
   const foot = describePart({ name: 'Foot1Bolt', materialCode: 'M' }, index);
   assert.equal(foot.kind, 'hardware');
@@ -268,7 +272,12 @@ test('real R8/BOM_hardware.json maps key example parts accurately when present',
   assert.equal(bearing.title, '608 bearing 8 x 22 x 7 mm');
   assert.equal(bearing.countInBuild, 31);
   const pulley = describePart({ name: 'DistalDrive0Roll0688', materialCode: 'M' }, index);
-  assert.equal(pulley.countInBuild, 14);
+  const bearings = fs.readFileSync(path.join(path.dirname(bomPath), 'parts.txt'), 'utf8')
+    .trim().split(/\r?\n/).filter(row => /Roll\d+688 M$/.test(row));
+  assert.match(pulley.title, /^688ZZ bearing 8 x 16 x 5 mm/);
+  assert.ok(bearings.some(row => row.includes('Pass')));
+  assert.ok(bearings.some(row => row.includes('Drive')));
+  assert.equal(pulley.countInBuild, bearings.length);
   const centre = describePart({ name: 'XBraceBolt0', materialCode: 'M' }, index);
   assert.equal(centre.title, '#8-32 x 1-1/2" fully threaded socket button head screw');
 });
