@@ -1,14 +1,128 @@
 # CAD IDE
 
-**An IDE for AI-driven agentic CAD.**
+**See what your AI agent just did to your CAD, and show it what to do next.**
 
-Drop **CAD IDE** (`cad-ide`) into any code-first CAD project (OpenCASCADE, CadQuery, build123d, OpenSCAD, JSCAD, or any folder of `.stl`/`.obj`/`.glb`/`.gltf`/`.ply`/`.3mf`/`.step` outputs). As your AI coding agent edits geometry and rebuilds parts, CAD IDE hot-swaps modified meshes in place, diffs every change against Git `HEAD`, lets you slice open cross-sections to inspect internal clearances, and turns clicked parts + 3D coordinates into copy-ready AI change-request prompts.
+Coding agents can write CAD scripts, but they can't see the part, and reading a diff won't tell you whether a bracket still clears the motor. CAD IDE is a live 3D workspace that sits between you and the agent. Parts update as they're rebuilt, every change is compared with Git, and anything you click or sketch becomes a precise instruction the agent can act on.
 
-Zero build steps, a single dependency (`three`), **Light** and **Dark** editorial modes synced across UI and WebGL, and a **zero-dropout detached daemon** that stays alive when agents finish, cancel, or restart.
+It works with any tool that writes meshes to a folder: OpenCASCADE, CadQuery, build123d, OpenSCAD, JSCAD and others. There is no build step and one dependency (`three`).
+
+![A part growing in place as its mesh is rebuilt, with a card listing the change in size, volume and mass](docs/media/live-reload.gif)
+
+<sub>The demos show [Daedalus R8](https://github.com/sidrk-dev/daedalus-arm), a cable-driven robot arm with 687 parts.</sub>
+
+**Jump to:** [Work with an agent](#work-with-an-agent) · [Inspect the design](#inspect-the-design) · [Get it built](#get-it-built) · [Quick start](#quick-start) · [Shortcuts](#keyboard-shortcuts)
 
 ---
 
-## Features
+## Work with an agent
+
+### Watch parts change as they're rebuilt
+
+When a mesh file changes, only that part is swapped. Your camera, selection, section cuts and pose stay where they were, and a card shows what moved: size, bounds, volume and estimated mass.
+
+**Why it's useful:** you can stay zoomed in on one detail while the agent iterates, and catch a wrong dimension seconds after the rebuild.
+
+### Sketch directly on a part
+
+![Drawing a rectangle and a circle on a plate, typing their sizes, then adding a note for the agent](docs/media/sketch.gif)
+
+Double-click a flat face and draw on it with lines, arcs, circles, slots, constraints and dimensions. The keys follow Onshape. Geometry snaps to the part's own corners, midpoints and hole centers. **Send to agent** saves the sketch as JSON, SVG and PNG, with every point in the part's coordinates.
+
+**Why it's useful:** "put a slot about here" becomes exact geometry. The agent gets coordinates and dimensions instead of a screenshot to guess from. [How it works](#part-view--face-sketches-for-agents)
+
+### Point at a part instead of describing it
+
+![Clicking a part, typing a change request and copying the finished prompt](docs/media/request.gif)
+
+Click a part, type a note and copy the prompt. It includes the part name, the source `file:line`, its size and the exact point you clicked.
+
+**Why it's useful:** the agent doesn't have to work out which of several hundred parts you meant, or where its code lives.
+
+### See exactly what changed
+
+![Unchanged parts fading out, then the previous version of a plate appearing as a translucent ghost](docs/media/diff.gif)
+
+Press `C` to fade everything that hasn't changed. Press `D` to overlay the version from Git as a ghost.
+
+**Why it's useful:** it's a code review for geometry. If an agent asked to edit one part also touched three others, you'll see it.
+
+---
+
+## Inspect the design
+
+### Cut it open
+
+![A section plane sweeping through the base of the arm and revealing its bearings and shafts](docs/media/section.gif)
+
+Press `X` and drag a plane along X, Y or Z, or combine all three. You can still click, measure and select the parts inside a cut.
+
+**Why it's useful:** bearing seats, screw engagement and internal clearances are hidden from outside. Here you can check them without opening a CAD package.
+
+### Pull the fasteners out
+
+![Screws and nuts sliding out of the arm along their own axes, then back in](docs/media/explode.gif)
+
+Explode the model by subassembly, radially, or by fastener only. In fastener mode the structure stays put while screws and nuts slide out along the direction they're inserted.
+
+**Why it's useful:** it shows how the thing goes together, and whether there's room to get each screw in.
+
+### Move the machine
+
+![The arm folding at the elbow, then the shoulder and wrist, as sliders are dragged](docs/media/pose.gif)
+
+Drag the joints and the whole assembly follows, including its drive cables and wiring. The panel reports whether the pose was checked for collisions and how much room is left above the worktop.
+
+**Why it's useful:** a design that fits at rest can still hit itself halfway through a move. *This rig is specific to Daedalus R8.*
+
+### Go straight to a collision
+
+![Choosing a contact warning, then the arm jumping to the pose where the two parts touch](docs/media/verify.gif)
+
+The **Verify** tab turns your check results into a list. Choose a finding to highlight both parts, jump to the pose where they touch, slice through the spot, or queue a fix for the agent.
+
+**Why it's useful:** "ForkBase × BaseTop, q=35 f=180" in a log file becomes something you can look at.
+
+### Find anything from the keyboard
+
+![Opening the command palette, folding the arm, then searching for a part by name](docs/media/palette.gif)
+
+`Ctrl+K` searches parts, groups, hardware, saved views, findings and commands in one box.
+
+**Why it's useful:** nobody wants to scroll through a 687-row parts tree.
+
+---
+
+## Get it built
+
+### Check it before you print it
+
+![Overhanging surfaces highlighted on a printed housing, then a wall measured at 11.59 mm](docs/media/print.gif)
+
+See overhangs in the part's real print orientation, and click any wall to measure its thickness. Walls under 1.2 mm are flagged. The card also lists the plate, material, dimensions and estimated mass.
+
+**Why it's useful:** you find the surface that needs support before spending ten hours printing it.
+
+### Know what to buy, and where it goes
+
+![Searching the bill of materials for a 608 bearing, then isolating all 31 of them in the model](docs/media/bom.gif)
+
+The **BOM** tab lists the hardware you still need and keeps track of what you have. **Locate** selects every matching part in the model.
+
+**Why it's useful:** you can see that the arm takes thirty-one 608 bearings, and where each one sits, then export the list as a CSV.
+
+---
+
+## Also included
+
+- **A server that outlives the agent.** `cad-ide start` runs in the background, so it's still there when an agent's turn ends.
+- **Rebuild from the viewer.** Press `R` for live build progress, step timings and quick rebuild buttons.
+- **One-click export.** Press `E` to download the selected parts as `.stl`, or use the button for `.3mf`.
+- **Measure** (`M`), **saved views** (`1`–`9`), shareable view links, clean PNG snapshots, and light and dark themes.
+
+**What works with any project:** live reload, sketches, change requests, Git comparison, sections, measuring, explode, search and export. **What needs data from your project:** Verify, BOM, print details and fastener directions read result files in the [formats described below](#verification-inspector). Quick rebuild buttons expect Daedalus R8's build script.
+
+<details>
+<summary><b>Full feature reference</b></summary>
 
 - **Zero-Dropout Background Daemon (`cad-ide start`)** — Spawns the server in its own detached session with `SIGHUP` protection, PID tracking, health checks, and log files under `~/.cad-ide/`. Never drops out when an AI coding agent finishes a turn or restarts.
 - **Realtime Hot-Swap (SSE)** — Watches your CAD workspace and hot-reloads changed parts in place while preserving camera angle, visibility, selection, and section cuts.
@@ -30,6 +144,8 @@ Zero build steps, a single dependency (`three`), **Light** and **Dark** editoria
 - **Clean PNG Snapshot** — Export a studio-lit viewport snapshot over the active Light/Dark backdrop.
 - **Model-Agnostic Auto-Discovery** — Reads optional `manifest.json` (or OpenCASCADE `parts.txt` + `assemble.tcl`), or works with zero config on any folder of meshes or drag-and-dropped local files.
 
+</details>
+
 ---
 
 ## Quick Start
@@ -37,7 +153,7 @@ Zero build steps, a single dependency (`three`), **Light** and **Dark** editoria
 Requires **Node.js 18.17+**.
 
 ```bash
-git clone <YOUR_GITHUB_REPO_URL> cad-ide
+git clone https://github.com/sidrk-dev/cad-ide.git
 cd cad-ide
 npm install
 ```
@@ -216,15 +332,27 @@ Describe what you want in the sketch card, then click **Send to agent**. CAD IDE
 Paste this prompt into any AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.) inside your CAD project:
 
 ```text
-Set up CAD IDE (<GITHUB_REPO_URL>) as a persistent realtime 3D CAD IDE for this project:
+Set up CAD IDE (https://github.com/sidrk-dev/cad-ide) as a persistent realtime 3D CAD IDE for this project:
 
-1. Clone <GITHUB_REPO_URL> into a `viewer/` directory in this repo (or add `viewer/` to `.gitignore` if you prefer not to track it) and run `npm install` inside `viewer/`.
+1. Clone https://github.com/sidrk-dev/cad-ide into a `viewer/` directory in this repo (or add `viewer/` to `.gitignore` if you prefer not to track it) and run `npm install` inside `viewer/`.
 2. Detect where this project outputs its 3D meshes (.stl, .obj, .glb, .gltf, .ply, .3mf) or .step/.stp files. If the project generates parts with a script, make sure each part has a clear filename (or optionally emit a `manifest.json` with part names, groups, colors, and `source: "file:line"` references).
 3. Start CAD IDE using its detached daemon CLI so it NEVER drops out when an agent turn ends:
    `node viewer/bin/cad-ide.mjs start --root . --port 4173`
    (or pass `--model <path>` to target a specific folder/file).
 4. Verify it is running with `node viewer/bin/cad-ide.mjs status` and confirm `http://127.0.0.1:4173/api/health` returns `ok: true`.
 5. Give me the URL (http://127.0.0.1:4173) and confirm that future CAD rebuilds will hot-reload automatically.
+```
+
+---
+
+## Re-recording the Demos
+
+The GIFs in `docs/media` come from real mouse and keyboard input in headless Chrome. To refresh them, serve a disposable, committed copy of a Daedalus R8 checkout on another port, then run the recorder. It needs `google-chrome` and `ffmpeg`, and it rewrites one mesh in that copy while recording.
+
+```bash
+node server.mjs --root /path/to/copy --port 4175
+node scripts/readme/record.mjs --root /path/to/copy            # all of them
+node scripts/readme/record.mjs --root /path/to/copy sketch bom # only some
 ```
 
 ---

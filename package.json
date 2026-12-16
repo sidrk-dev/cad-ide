@@ -22,6 +22,7 @@
     "bin/",
     "public/",
     "lib/",
+    "docs/sketches-for-agents.md",
     "server.mjs",
     "README.md",
     "LICENSE"
