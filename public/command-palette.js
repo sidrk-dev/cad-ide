@@ -1,7 +1,9 @@
 // Command Palette (Ctrl+K / Cmd+K): fuzzy search, provider registry,
 // prefix modes (> actions, @ groups, # views, ! verify), and recent commands.
 
-const RECENT_STORAGE_KEY = 'cad-ide.cmd.recent.v1';
+import { projectKey } from './project-store.js';
+
+const recentKey = () => projectKey('cad-ide.cmd.recent.v2.', 'recent'); // part names are in it
 const MAX_RECENT = 12;
 export const MAX_RENDERED_ROWS = 50;
 
@@ -498,7 +500,7 @@ export function createCommandPalette(options = {}) {
 
   function loadRecentIds() {
     try {
-      const raw = localStorage.getItem(RECENT_STORAGE_KEY);
+      const raw = recentKey() && localStorage.getItem(recentKey());
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed.filter((x) => typeof x === 'string').slice(0, MAX_RECENT) : [];
@@ -511,7 +513,7 @@ export function createCommandPalette(options = {}) {
     if (typeof id !== 'string' || !id) return;
     recentIds = [id, ...recentIds.filter((x) => x !== id)].slice(0, MAX_RECENT);
     try {
-      localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(recentIds));
+      if (recentKey()) localStorage.setItem(recentKey(), JSON.stringify(recentIds));
     } catch {}
   }
 
@@ -711,6 +713,7 @@ export function createCommandPalette(options = {}) {
   function open(initialValue = '') {
     if (!backdrop || !input) return;
     if (!isOpen()) {
+      if (recentKey()) recentIds = loadRecentIds(); // the project was not known when the page started
       lastFocused = document.activeElement;
     }
     backdrop.classList.remove('hidden');

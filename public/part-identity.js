@@ -64,7 +64,9 @@ export function extractPartNote(note, partName) {
 }
 
 /**
- * Pure helper: build reverse index from CAD part name -> { line, indexInLine, countInLine }.
+ * Pure helper: build reverse index from CAD part name -> { line, indexInLine, countInLine, lines }.
+ * Retains all matching BOM lines when a part appears in multiple entries while keeping
+ * top-level `line`, `indexInLine`, and `countInLine` pointing at the primary (first) match.
  */
 export function buildBomIndex(bomLines) {
   const index = new Map();
@@ -76,12 +78,17 @@ export function buildBomIndex(bomLines) {
     for (let i = 0; i < countInLine; i++) {
       const partName = line.parts[i];
       if (typeof partName !== 'string' || !partName) continue;
-      if (!index.has(partName)) {
+      const match = { line, indexInLine: i, countInLine };
+      const existing = index.get(partName);
+      if (!existing) {
         index.set(partName, {
           line,
           indexInLine: i,
           countInLine,
+          lines: [match],
         });
+      } else {
+        existing.lines.push(match);
       }
     }
   }
@@ -127,6 +134,8 @@ export function describePart(part, bomIndex, bboxSize) {
       ? `${position} of ${countInBuild} in this build`
       : `mesh ${position} of ${countInLine} · ${countInBuild} in this build`;
     const note = typeof line.note === 'string' ? line.note : '';
+    const allEntries = Array.isArray(entry.lines) ? entry.lines : [];
+    const additionalLines = allEntries.slice(1).map((e) => e.line).filter(Boolean);
 
     return {
       kind: 'hardware',
@@ -144,6 +153,7 @@ export function describePart(part, bomIndex, bboxSize) {
       optional: Boolean(line.optional),
       measured,
       siblings: Array.isArray(line.parts) ? [...line.parts] : [],
+      additionalLines,
       materialCode: code || null,
       printable,
     };
@@ -172,6 +182,7 @@ export function describePart(part, bomIndex, bboxSize) {
     optional: false,
     measured,
     siblings: [],
+    additionalLines: [],
     materialCode: code || null,
     printable,
   };
@@ -328,6 +339,20 @@ export function createPartIdentityController(viewerApi) {
       details.append(el('summary', '', 'Purchase note'));
       details.append(el('p', 'identity-note-body', desc.note));
       frag.append(details);
+    }
+
+    if (Array.isArray(desc.additionalLines) && desc.additionalLines.length > 0) {
+      const extraWrap = el('div', 'identity-meta-row');
+      extraWrap.style.cssText = 'flex-direction:column;align-items:flex-start;gap:2px;';
+      extraWrap.append(el('span', 'identity-count', `Also in ${desc.additionalLines.length} other BOM line${desc.additionalLines.length === 1 ? '' : 's'}:`));
+      for (const extra of desc.additionalLines) {
+        const extraBtn = el('button', 'mini-btn', truncateHardwareName(extra.item, SHORT_ITEM_MAX_CHARS));
+        extraBtn.type = 'button';
+        extraBtn.title = `Show "${extra.item}" in BOM`;
+        extraBtn.addEventListener('click', () => viewerApi.showInBom?.(extra.item));
+        extraWrap.append(extraBtn);
+      }
+      frag.append(extraWrap);
     }
 
     const actions = el('div', 'identity-actions');

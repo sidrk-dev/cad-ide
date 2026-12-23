@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "id": "housing-output-cap",
+  "kind": "mechanical",
+  "title": "Output cap to gear housing",
+  "a": { "part": "output-cap" },
+  "b": { "part": "gear-housing" },
+  "appliesTo": [
+    { "a": "output-cap-right", "b": "gear-housing-right", "mirror": "y" }
+  ],
+  "section": { "origin": [0, 120, 0], "normal": [1, 0, 0] },
+  "locating": [
+    { "feature": "40 mm spigot on the cap, 4 mm long", "constrains": ["x", "y"] },
+    { "feature": "flat rim of the housing", "constrains": ["z", "rx", "ry"] },
+    { "feature": "3 mm dowel in the housing rim", "constrains": ["rz"] }
+  ],
+  "holes": [
+    { "name": "M3 screws on a 50 mm circle", "count": 4, "aDiameterMm": 3.4, "bDiameterMm": 2.5, "positionTolMm": 0.2, "screwMm": 3, "screwInto": "b", "heads": [{ "side": "a", "diameterMm": 5.5, "heightMm": 3 }] }
+  ],
+  "loads": [
+    { "name": "bearing push outward", "value": 300, "unit": "N", "path": "bearing outer ring, cap shoulder, four M3 screws in tension, housing" },
+    { "name": "bearing side load", "value": 150, "unit": "N", "path": "cap spigot against the housing bore; the screws carry no shear" }
+  ],
+  "fits": [
+    { "feature": "spigot in housing bore", "nominalMm": 40, "aTolMm": [-0.025, -0.009], "bTolMm": [0, 0.025], "hole": "b" },
+    { "feature": "cap hole over dowel", "nominalMm": 3, "aTolMm": [0.012, 0.03], "bTolMm": [0.002, 0.008], "hole": "a" }
+  ],
+  "shared": [
+    { "name": "bore and spigot nominal diameter", "value": 40, "unit": "mm", "owner": "b" },
+    { "name": "M3 screw circle diameter", "value": 50, "unit": "mm", "owner": "b" }
+  ],
+  "assembly": [
+    "Press the dowel into the housing rim",
+    "Seat the bearing in the cap",
+    "Slide the cap over the dowel until the rim touches; the spigot enters first",
+    "Fit four M3 screws from outside with a straight hex key",
+    "To remove: take out the screws and jack the cap off with two M3 screws in its threaded holes"
+  ]
+}

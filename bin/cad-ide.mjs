@@ -21,6 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { NEUTRAL_DIR, findProgram, windowsProgram } from '../lib/find-program.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -136,10 +137,11 @@ function removeInstance(port) {
 
 function openBrowser(url) {
   const plat = process.platform;
-  const cmd = plat === 'darwin' ? 'open' : plat === 'win32' ? 'cmd' : 'xdg-open';
+  const cmd = plat === 'win32' ? windowsProgram('cmd') : findProgram(plat === 'darwin' ? 'open' : 'xdg-open');
+  if (!cmd) return;
   const args = plat === 'win32' ? ['/c', 'start', '', url] : [url];
   try {
-    const c = spawn(cmd, args, { detached: true, stdio: 'ignore' });
+    const c = spawn(cmd, args, { detached: true, stdio: 'ignore', cwd: NEUTRAL_DIR });
     c.unref();
   } catch {}
 }
@@ -322,8 +324,10 @@ WantedBy=default.target
 `;
   fs.writeFileSync(unitPath, unit, 'utf8');
   try {
-    execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'inherit' });
-    execFileSync('systemctl', ['--user', 'enable', '--now', `cad-ide-${opts.port}.service`], { stdio: 'inherit' });
+    const systemctl = findProgram('systemctl');
+    if (!systemctl) throw new Error('systemctl not found');
+    execFileSync(systemctl, ['--user', 'daemon-reload'], { stdio: 'inherit' });
+    execFileSync(systemctl, ['--user', 'enable', '--now', `cad-ide-${opts.port}.service`], { stdio: 'inherit' });
     console.log(`Installed & started systemd user service: ${unitPath}`);
   } catch (err) {
     console.log(`Wrote unit file to ${unitPath}. Enable with:\n  systemctl --user daemon-reload && systemctl --user enable --now cad-ide-${opts.port}.service`);

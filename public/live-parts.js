@@ -1,3 +1,21 @@
+const META_FIELDS = [
+  'gitStatus',
+  'group',
+  'groupIndex',
+  'printable',
+  'color',
+  'source',
+  'name',
+  'material',
+  'materialCode',
+  'order',
+  'format',
+  'triCount',
+  'canGitDiff',
+  'densityGCm3',
+  'process',
+];
+
 // Compute diff between old snapshot and new snapshot
 export function diffSnapshots(oldSnap, newSnap) {
   const added = [];
@@ -11,14 +29,7 @@ export function diffSnapshots(oldSnap, newSnap) {
       added.push(part);
     } else if (prev.hash !== part.hash) {
       modified.push(part);
-    } else if (
-      prev.gitStatus !== part.gitStatus ||
-      prev.group !== part.group ||
-      prev.groupIndex !== part.groupIndex ||
-      prev.printable !== part.printable ||
-      prev.color !== part.color ||
-      prev.source !== part.source
-    ) {
+    } else if (META_FIELDS.some(field => prev[field] !== part[field])) {
       metaChanged.push(part);
     }
   }

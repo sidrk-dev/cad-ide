@@ -2,6 +2,7 @@ import { request as httpRequest } from 'node:http';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -253,6 +254,27 @@ async function waitForCondition(fn, timeoutMs = 5000) {
   }
   throw new Error('Timed out waiting for condition');
 }
+
+test('cancel also stops the processes that the build command started', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'cad-ide-cancel-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5 }));
+  await writeFile(join(root, 'compile.cjs'), `require('node:fs').writeFileSync('child.pid', String(process.pid)); setTimeout(() => {}, 30000);`);
+  const runner = createBuildRunner({
+    root,
+    host: '127.0.0.1',
+    projectConfig: { build: { command: 'node compile.cjs && node compile.cjs' } }, // runs in a shell
+  });
+  t.after(() => runner.dispose());
+  await runner.ready;
+  assert.equal(runner.startBuild({ mode: 'fast' }).ok, true);
+  let pid = 0;
+  await waitForCondition(() => { try { pid = Number(readFileSync(join(root, 'child.pid'), 'utf8')); } catch {} return pid > 0; });
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  t.after(() => { if (alive()) process.kill(pid); });
+  assert.equal(alive(), true);
+  runner.cancelBuild();
+  await waitForCondition(() => !runner.getStatus().running && !alive());
+});
 
 test('createBuildRunner: passive logs, trigger guard, single-flight, throttling, failure, and cancel', async (t) => {
   const root = await makeTempWorkspace(t, { withBuildScript: true });

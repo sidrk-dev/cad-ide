@@ -1,0 +1,27 @@
+{
+  "schema": 1,
+  "id": "heater-feed",
+  "kind": "electrical",
+  "title": "Controller board to heater plate, through a lead",
+  "a": {
+    "part": "controller-board",
+    "ref": "J5",
+    "connector": { "family": "Larch-4.2", "positions": 2, "gender": "pin-header", "keying": "code A" },
+    "cable": { "family": "Larch-4.2", "positions": 2, "gender": "socket", "keying": "code A" }
+  },
+  "b": {
+    "part": "heater-plate",
+    "ref": "J1",
+    "connector": { "family": "Larch-4.2", "positions": 2, "gender": "plug", "keying": "code B" },
+    "cable": { "family": "Larch-4.2", "positions": 2, "gender": "socket", "keying": "code B" }
+  },
+  "pins": [
+    { "aPin": "1", "bPin": "1", "net": "HEAT_24V", "currentA": 2.5, "ratedA": 6, "role": "supply", "switchedBy": "Q3 on the controller" },
+    { "aPin": "2", "bPin": "2", "net": "GND", "currentA": 2.5, "ratedA": 6, "role": "ground", "domain": "logic" }
+  ],
+  "voltageV": 24,
+  "orientation": "The latch faces up at both ends. Code A at the controller and code B at the heater stop the lead going in backwards.",
+  "shared": [
+    { "name": "lead length", "value": 180, "unit": "mm", "owner": "a" }
+  ]
+}

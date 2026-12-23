@@ -1,0 +1,125 @@
+{
+  "schema": 1,
+  "id": "sendcutsend",
+  "name": "SendCutSend",
+  "source": "https://app.sendcutsend.com/materials",
+  "readOn": "2026-12-22",
+  "notes": [
+    "Rows: every metal sheet with a public bending operation in the catalog. Lengths in inches, as published.",
+    "bendRadiusIn is effective_bend_radius, the radius the calculator unfolds with; bend_radius (tooling) is not used.",
+    "minFlangeIn is min_flange_length: flat length from the bend line to the free edge, before bending.",
+    "minHoleIn is min_hole_diameter. dieIn is bottom_die."
+  ],
+  "rules": {
+    "holeToBend": {
+      "dieFactor": 0.5,
+      "source": "https://sendcutsend.com/guidelines/bend-deformation/",
+      "readOn": "2026-12-22",
+      "text": "Cut features stay at least half the die width from the bend line."
+    },
+    "minFlange": {
+      "source": "https://sendcutsend.com/guidelines/bend-deformation/",
+      "readOn": "2026-12-22",
+      "text": "Each flange meets the minimum flat flange length listed for the material and thickness."
+    },
+    "flangeSupport": {
+      "minShare": 0.5,
+      "thickIn": 0.187,
+      "source": "https://sendcutsend.com/faq/what-are-your-bending-requirements/",
+      "readOn": "2026-12-22",
+      "text": "Flanges meet the minimum length for at least about 50 to 60 % of the bend's length; sheet of 0.187 in and over may need all of it. Where a taper dips below the minimum it distorts unless relieved: https://sendcutsend.com/blog/avoid-deformation-bent-sheet-metal/"
+    },
+    "channelBase": {
+      "baseToFlange": 2,
+      "source": "https://sendcutsend.com/services/cnc-bending/",
+      "readOn": "2026-12-22",
+      "text": "The base of a U or C channel in sheet metal is at least twice the flange length."
+    },
+    "bendAngle": {
+      "source": "https://sendcutsend.com/services/cnc-bending/",
+      "readOn": "2026-12-22",
+      "text": "Bends are between 5 and 130 degrees; the catalog repeats both per material."
+    },
+    "bendSpec": {
+      "source": "https://sendcutsend.com/services/cnc-bending/",
+      "readOn": "2026-12-22",
+      "text": "Radius and K factor are fixed per material and thickness; custom radii are not offered."
+    },
+    "minHole": {
+      "source": "https://app.sendcutsend.com/materials",
+      "readOn": "2026-12-22",
+      "text": "No hole is smaller than the minimum hole diameter listed for the material and thickness."
+    },
+    "holeToThickness": {
+      "thicknessFactor": 0.5,
+      "source": "https://sendcutsend.com/guidelines/bend-deformation/",
+      "readOn": "2026-12-22",
+      "text": "The preflight list asks for holes of at least half the thickness in laser-cut parts. The catalog minimum is lower, so this only warns."
+    },
+    "uniformSheet": {
+      "source": "https://sendcutsend.com/guidelines/bend-deformation/",
+      "readOn": "2026-12-22",
+      "text": "A 3D part is one solid of uniform thickness modelled with the matching bend specs."
+    }
+  },
+  "excluded": [
+    {
+      "material": "2024-T3",
+      "thicknessIn": 0.025,
+      "sku": "ALU2024-025",
+      "reason": "The catalog lists bending for this sheet but does not offer it to the public."
+    }
+  ],
+  "rows": [
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-030", "thicknessIn": 0.03, "kFactor": 0.36, "bendRadiusIn": 0.08, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.015, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-048", "thicknessIn": 0.048, "kFactor": 0.36, "bendRadiusIn": 0.08, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.019, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-060", "thicknessIn": 0.06, "kFactor": 0.34, "bendRadiusIn": 0.07, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.014, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-074", "thicknessIn": 0.074, "kFactor": 0.36, "bendRadiusIn": 0.075, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.017, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-100", "thicknessIn": 0.1, "kFactor": 0.36, "bendRadiusIn": 0.187, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.023, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-125", "thicknessIn": 0.125, "kFactor": 0.38, "bendRadiusIn": 0.15, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.032, "minBendAngleDeg": 5, "maxBendAngleDeg": 120},
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-187", "thicknessIn": 0.187, "kFactor": 0.35, "bendRadiusIn": 0.13, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.042, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "304 Stainless Steel", "catalogName": "Stainless Steel (304 series)", "sku": "SST-250", "thicknessIn": 0.25, "kFactor": 0.34, "bendRadiusIn": 0.225, "dieIn": 1.575, "minFlangeIn": 1.15, "minHoleIn": 0.057, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "316 Stainless Steel", "catalogName": "Stainless Steel (316 series)", "sku": "SST316-060", "thicknessIn": 0.06, "kFactor": 0.34, "bendRadiusIn": 0.07, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.024, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "316 Stainless Steel", "catalogName": "Stainless Steel (316 series)", "sku": "SST316-125", "thicknessIn": 0.125, "kFactor": 0.38, "bendRadiusIn": 0.15, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.05, "minBendAngleDeg": 5, "maxBendAngleDeg": 120},
+    {"material": "316 Stainless Steel", "catalogName": "Stainless Steel (316 series)", "sku": "SST316-187", "thicknessIn": 0.187, "kFactor": 0.35, "bendRadiusIn": 0.13, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.075, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "316 Stainless Steel", "catalogName": "Stainless Steel (316 series)", "sku": "SST316-250", "thicknessIn": 0.25, "kFactor": 0.34, "bendRadiusIn": 0.225, "dieIn": 1.575, "minFlangeIn": 1.15, "minHoleIn": 0.08, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "4130", "catalogName": "4130 Chromoly", "sku": "CRO4130-050", "thicknessIn": 0.05, "kFactor": 0.38, "bendRadiusIn": 0.05, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.02, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "4130", "catalogName": "4130 Chromoly", "sku": "CRO4130-063", "thicknessIn": 0.063, "kFactor": 0.41, "bendRadiusIn": 0.05, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.025, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "4130", "catalogName": "4130 Chromoly", "sku": "CRO4130-125", "thicknessIn": 0.125, "kFactor": 0.43, "bendRadiusIn": 0.09, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.05, "minBendAngleDeg": 5, "maxBendAngleDeg": 120},
+    {"material": "4130", "catalogName": "4130 Chromoly", "sku": "CRO4130-190", "thicknessIn": 0.19, "kFactor": 0.37, "bendRadiusIn": 0.125, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.07, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "4130", "catalogName": "4130 Chromoly", "sku": "CRO4130-250", "thicknessIn": 0.25, "kFactor": 0.36, "bendRadiusIn": 0.17, "dieIn": 1.575, "minFlangeIn": 1.15, "minHoleIn": 0.1, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-040", "thicknessIn": 0.04, "kFactor": 0.45, "bendRadiusIn": 0.024, "dieIn": 0.472, "minFlangeIn": 0.254, "minHoleIn": 0.015, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-063", "thicknessIn": 0.063, "kFactor": 0.42, "bendRadiusIn": 0.035, "dieIn": 0.472, "minFlangeIn": 0.254, "minHoleIn": 0.014, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-080", "thicknessIn": 0.08, "kFactor": 0.48, "bendRadiusIn": 0.038, "dieIn": 0.472, "minFlangeIn": 0.254, "minHoleIn": 0.014, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-090", "thicknessIn": 0.09, "kFactor": 0.37, "bendRadiusIn": 0.032, "dieIn": 0.472, "minFlangeIn": 0.254, "minHoleIn": 0.018, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-100", "thicknessIn": 0.1, "kFactor": 0.4, "bendRadiusIn": 0.125, "dieIn": 0.63, "minFlangeIn": 0.367, "minHoleIn": 0.023, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-125", "thicknessIn": 0.125, "kFactor": 0.44, "bendRadiusIn": 0.125, "dieIn": 0.63, "minFlangeIn": 0.367, "minHoleIn": 0.032, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-187", "thicknessIn": 0.187, "kFactor": 0.43, "bendRadiusIn": 0.25, "dieIn": 0.984, "minFlangeIn": 0.619, "minHoleIn": 0.042, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "5052-H32", "catalogName": "5052 H32 Aluminum", "sku": "ALU-250", "thicknessIn": 0.25, "kFactor": 0.42, "bendRadiusIn": 0.25, "dieIn": 1.575, "minFlangeIn": 1.149, "minHoleIn": 0.057, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "Brass", "catalogName": "Brass", "sku": "BRS-040", "thicknessIn": 0.04, "kFactor": 0.38, "bendRadiusIn": 0.04, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.016, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Brass", "catalogName": "Brass", "sku": "BRS-063", "thicknessIn": 0.063, "kFactor": 0.38, "bendRadiusIn": 0.04, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.025, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Brass", "catalogName": "Brass", "sku": "BRS-125", "thicknessIn": 0.125, "kFactor": 0.36, "bendRadiusIn": 0.06, "dieIn": 0.63, "minFlangeIn": 0.368, "minHoleIn": 0.045, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Brass", "catalogName": "Brass", "sku": "BRS-187", "thicknessIn": 0.187, "kFactor": 0.38, "bendRadiusIn": 0.095, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.055, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "Brass", "catalogName": "Brass", "sku": "BRS-250", "thicknessIn": 0.25, "kFactor": 0.38, "bendRadiusIn": 0.13, "dieIn": 1.575, "minFlangeIn": 1.15, "minHoleIn": 0.089, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "Copper", "catalogName": "Copper", "sku": "COP-032", "thicknessIn": 0.032, "kFactor": 0.34, "bendRadiusIn": 0.052, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.016, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Copper", "catalogName": "Copper", "sku": "COP-040", "thicknessIn": 0.04, "kFactor": 0.34, "bendRadiusIn": 0.052, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.016, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Copper", "catalogName": "Copper", "sku": "COP-063", "thicknessIn": 0.063, "kFactor": 0.35, "bendRadiusIn": 0.024, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.025, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Copper", "catalogName": "Copper", "sku": "COP-125", "thicknessIn": 0.125, "kFactor": 0.34, "bendRadiusIn": 0.05, "dieIn": 0.63, "minFlangeIn": 0.368, "minHoleIn": 0.04, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Copper", "catalogName": "Copper", "sku": "COP-187", "thicknessIn": 0.187, "kFactor": 0.36, "bendRadiusIn": 0.118, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.06, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "Copper", "catalogName": "Copper", "sku": "COP-250", "thicknessIn": 0.25, "kFactor": 0.33, "bendRadiusIn": 0.14, "dieIn": 1.575, "minFlangeIn": 1.15, "minHoleIn": 0.089, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "G90 Galvanized Steel", "catalogName": "G90 Galvanized", "sku": "G90-030", "thicknessIn": 0.03, "kFactor": 0.38, "bendRadiusIn": 0.045, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.015, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "G90 Galvanized Steel", "catalogName": "G90 Galvanized", "sku": "G90-048", "thicknessIn": 0.048, "kFactor": 0.38, "bendRadiusIn": 0.045, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.02, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "G90 Galvanized Steel", "catalogName": "G90 Galvanized", "sku": "G90-059", "thicknessIn": 0.059, "kFactor": 0.36, "bendRadiusIn": 0.063, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.022, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "G90 Galvanized Steel", "catalogName": "G90 Galvanized", "sku": "G90-074", "thicknessIn": 0.074, "kFactor": 0.4, "bendRadiusIn": 0.063, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.028, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Grade 2 Titanium", "catalogName": "Grade 2 Titanium", "sku": "TIGR2-040", "thicknessIn": 0.04, "kFactor": 0.38, "bendRadiusIn": 0.045, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.02, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "CRS-030", "thicknessIn": 0.03, "kFactor": 0.38, "bendRadiusIn": 0.045, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.015, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "CRS-048", "thicknessIn": 0.048, "kFactor": 0.38, "bendRadiusIn": 0.048, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.018, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "CRS-059", "thicknessIn": 0.059, "kFactor": 0.4, "bendRadiusIn": 0.063, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.014, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "CRS-074", "thicknessIn": 0.074, "kFactor": 0.4, "bendRadiusIn": 0.063, "dieIn": 0.472, "minFlangeIn": 0.255, "minHoleIn": 0.017, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "CRS-104", "thicknessIn": 0.104, "kFactor": 0.34, "bendRadiusIn": 0.063, "dieIn": 0.63, "minFlangeIn": 0.368, "minHoleIn": 0.023, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "CRS-119", "thicknessIn": 0.119, "kFactor": 0.38, "bendRadiusIn": 0.063, "dieIn": 0.63, "minFlangeIn": 0.368, "minHoleIn": 0.028, "minBendAngleDeg": 5, "maxBendAngleDeg": 130},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "CRS-135", "thicknessIn": 0.135, "kFactor": 0.32, "bendRadiusIn": 0.1, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.032, "minBendAngleDeg": 5, "maxBendAngleDeg": 110},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "HRP-188", "thicknessIn": 0.188, "kFactor": 0.36, "bendRadiusIn": 0.125, "dieIn": 0.984, "minFlangeIn": 0.62, "minHoleIn": 0.042, "minBendAngleDeg": 5, "maxBendAngleDeg": 90},
+    {"material": "Mild Steel", "catalogName": "A36/1008 Mild Steel", "sku": "HRP-250", "thicknessIn": 0.25, "kFactor": 0.36, "bendRadiusIn": 0.15, "dieIn": 1.575, "minFlangeIn": 1.149, "minHoleIn": 0.057, "minBendAngleDeg": 5, "maxBendAngleDeg": 90}
+  ]
+}

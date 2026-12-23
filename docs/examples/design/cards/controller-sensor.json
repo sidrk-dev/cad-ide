@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "id": "controller-sensor",
+  "kind": "electrical",
+  "title": "Controller board to sensor board, stacked",
+  "a": {
+    "part": "controller-board",
+    "ref": "J2",
+    "connector": { "family": "Birch-1.27", "positions": 4, "gender": "pin-header", "keying": "shroud" }
+  },
+  "b": {
+    "part": "sensor-board",
+    "ref": "J1",
+    "connector": { "family": "Birch-1.27", "positions": 4, "gender": "socket", "keying": "shroud" }
+  },
+  "pins": [
+    { "aPin": "1", "bPin": "2", "net": "+5V", "currentA": 0.3, "ratedA": 0.5, "role": "supply", "switchedBy": null },
+    { "aPin": "2", "bPin": "1", "net": "GND", "currentA": 0.32, "ratedA": 0.5, "role": "ground", "domain": "logic" },
+    { "aPin": "3", "bPin": "4", "net": "SPI_CLK", "currentA": 0.01, "ratedA": 0.5, "role": "signal", "bus": "sensor SPI" },
+    { "aPin": "4", "bPin": "3", "net": "SPI_DATA", "currentA": 0.01, "ratedA": 0.5, "role": "signal", "bus": "sensor SPI" }
+  ],
+  "voltageV": 5,
+  "orientation": "J2 is on the top of the controller, J1 on the bottom of the sensor board, so each row is mirrored. Pin 1 of J2 is nearest the board notch. The shroud key stops reversed mating.",
+  "shared": [
+    { "name": "stack height between boards", "value": 8, "unit": "mm", "owner": "a" },
+    { "name": "connector centre to board datum hole, x", "value": 12.5, "unit": "mm", "owner": "a" }
+  ]
+}

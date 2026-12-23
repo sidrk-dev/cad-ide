@@ -1,0 +1,77 @@
+{
+  "schema": 1,
+  "checks": [
+    {
+      "id": "cap-mass",
+      "metric": "output-cap.massG",
+      "op": "<=",
+      "limit": 45,
+      "unit": "g",
+      "why": "The arm's mass budget gives the cap 45 g"
+    },
+    {
+      "id": "cap-clearance-least",
+      "metric": "card.housing-output-cap.minClearanceMm",
+      "op": ">=",
+      "limit": 0.002,
+      "unit": "mm",
+      "why": "The cap must come off by hand, with some room left for the cold case worked out in the card"
+    },
+    {
+      "id": "cap-clearance-most",
+      "metric": "card.housing-output-cap.maxClearanceMm",
+      "op": "<=",
+      "limit": 0.08,
+      "unit": "mm",
+      "why": "More play than this moves the gear mesh out of tolerance"
+    },
+    {
+      "id": "wrong-mates",
+      "metric": "cards.matingFailures",
+      "op": "==",
+      "limit": 0,
+      "unit": "count",
+      "why": "No plug may fit a connector or lead end where it would short a supply, exceed a voltage or bypass a switch"
+    },
+    {
+      "id": "controller-drc",
+      "metric": "board.controller-board.drcErrors",
+      "op": "==",
+      "limit": 0,
+      "unit": "count",
+      "why": "The board house rejects boards with rule errors"
+    },
+    {
+      "id": "controller-unconnected",
+      "metric": "board.controller-board.unconnected",
+      "op": "==",
+      "limit": 0,
+      "unit": "count",
+      "why": "An unrouted net is a dead circuit"
+    },
+    {
+      "id": "controller-exclusions",
+      "metric": "board.controller-board.exclusions",
+      "op": "==",
+      "limit": 0,
+      "unit": "count",
+      "why": "An excluded rule error is still an error until a person accepts it"
+    },
+    {
+      "id": "controller-ignored-rules",
+      "metric": "board.controller-board.ignoredRules",
+      "op": "<=",
+      "limit": 9,
+      "unit": "count",
+      "why": "Baseline of this example board: KiCad 10 ignores 9 rules by default, 5 DRC and 4 ERC. Use your own board's count. More than that means a rule was switched off"
+    },
+    {
+      "id": "controller-rules",
+      "metric": "board.controller-board.rulesSha256",
+      "op": "==",
+      "limit": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "unit": "sha256",
+      "why": "INVENTED HASH, replace it with your board's value. Any change to rule severities, net classes, minimums or custom rules needs a person's decision"
+    }
+  ]
+}

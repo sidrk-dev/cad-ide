@@ -25,6 +25,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/design.css" />
   <script type="importmap">
     {
       "imports": {
@@ -128,9 +129,11 @@
           <span>before</span>
         </button>
 
-        <span class="topbar-sep" aria-hidden="true"></span>
+        <button id="btn-diff-heatmap" class="chrome-btn" title="Signed mesh deviation heatmap vs previous / Git HEAD">
+          <span>heatmap</span>
+        </button>
 
-        <button id="btn-command-palette" class="chrome-btn cmd-trigger-btn" title="Command palette (Ctrl+K / ⌘K)" aria-label="Open command palette">⌘K</button>
+        <span class="topbar-sep" aria-hidden="true"></span>
 
         <button id="btn-screenshot" class="chrome-icon-btn" title="Save clean PNG snapshot of viewport" aria-label="Save PNG snapshot">
           <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">
@@ -159,6 +162,8 @@
           </svg>
         </button>
       </div>
+
+      <button id="btn-command-palette" class="chrome-btn cmd-trigger-btn" title="Command palette (Ctrl+K / ⌘K)" aria-label="Open command palette">⌘K</button>
     </header>
 
     <!-- Inspection View Bookmarks Popover (fixed outside topbar overflow) -->
@@ -179,7 +184,9 @@
           <button class="panel-tab active" data-left-tab="parts">Parts <span id="tab-parts-count" class="tab-badge">0</span></button>
           <button class="panel-tab" data-left-tab="bom" title="Non-printed bill of materials">BOM <span id="bom-count" class="tab-badge accent hidden"></span></button>
           <button class="panel-tab" data-left-tab="verify" title="Verification diagnostics (interferences, contacts, clearances, joints, wrist fit)">Verify <span id="verify-count" class="tab-badge hidden"></span></button>
+          <button class="panel-tab" data-left-tab="robot" title="Robotics kinematics, CoM/stability, harnesses, ECAD-MCAD, gates G1–G7 &amp; agent queue">Robot <span id="robot-badge" class="tab-badge hidden"></span></button>
           <button class="panel-tab" data-left-tab="changes">Activity <span id="tab-changes-count" class="tab-badge warn hidden">0</span></button>
+          <button class="panel-tab" data-left-tab="design" title="Joint cards, locked checks, trials and reviews">Design</button>
         </div>
 
         <!-- Parts Tab -->
@@ -187,6 +194,7 @@
           <div class="search-row">
             <input id="part-search" type="text" placeholder="Filter parts or groups… (/)" autocomplete="off" />
             <button id="btn-clear-search" class="chrome-icon-btn small hidden" title="Clear search">×</button>
+            <button id="btn-part-maker" class="mini-btn" title="Write a build123d part and build it">+ part</button>
           </div>
 
           <div class="filter-row">
@@ -250,6 +258,14 @@
           <div id="verify-sources"></div>
         </div>
 
+        <!-- Robotics Panel Tab -->
+        <div id="left-tab-robot" class="panel-body scroll-list">
+          <div id="robot-panel-root"></div>
+        </div>
+
+        <!-- Design Review Tab -->
+        <div id="left-tab-design" class="panel-body scroll-list"></div>
+
         <!-- Activity / Changes Tab -->
         <div id="left-tab-changes" class="panel-body">
           <div class="changes-toolbar">
@@ -281,6 +297,7 @@
             <p class="welcome-body">Drop <code>.stl</code>, <code>.obj</code>, <code>.glb</code>, <code>.gltf</code>, <code>.ply</code>, or <code>.3mf</code> files right onto this canvas — or open any local CAD directory or <code>.step</code> assembly file to watch it in realtime.</p>
             <div class="welcome-actions">
               <button id="btn-welcome-open" class="primary-btn">Open Folder or File…</button>
+              <button id="btn-welcome-part" class="chrome-btn">New build123d Part…</button>
               <button id="btn-welcome-rescan" class="chrome-btn">Rescan Workspace</button>
             </div>
           </div>
@@ -301,11 +318,26 @@
           <button id="toast-action" class="mini-btn hidden"></button>
         </div>
 
+        <!-- Work of an earlier version, kept without a project -->
+        <div id="earlier-work" class="hidden" role="region" aria-label="Work saved by an earlier version">
+          <p role="status"></p>
+          <button type="button" class="primary-btn small">Use here</button>
+          <button type="button" class="chrome-btn small">Not this project</button>
+        </div>
+
         <!-- Measurement HUD -->
         <div id="measure-hud" class="hidden">
-          <div class="measure-title">measure mode <span class="hint">click 2 points · esc to exit</span></div>
+          <div class="measure-title">measure mode <span id="measure-snap-badge" class="measure-snap-badge hidden"></span><span class="hint">esc to exit</span></div>
+          <div class="measure-modes" role="group" aria-label="Measurement mode">
+            <button type="button" class="mini-btn active" data-measure-mode="distance">distance</button>
+            <button type="button" class="mini-btn" data-measure-mode="diameter">diameter</button>
+            <button type="button" class="mini-btn" data-measure-mode="angle">angle</button>
+            <button type="button" class="mini-btn" data-measure-mode="gap">gap</button>
+          </div>
           <div id="measure-readout">Click first point on any part…</div>
+          <div id="measure-pinned-list" class="measure-pinned-list hidden"></div>
           <div class="measure-actions">
+            <button id="btn-measure-send" class="primary-btn small hidden" title="Send latest measurement to agent request queue">Send to Request</button>
             <button id="btn-measure-copy" class="mini-btn hidden">copy</button>
             <button id="btn-measure-clear" class="mini-btn">clear</button>
             <button id="btn-measure-exit" class="mini-btn">done</button>
@@ -343,6 +375,7 @@
             export .stl
           </button>
           <button id="btn-hud-export-3mf" class="chrome-btn small" title="Download slicer-ready .3mf (flat on Z=0)">3mf</button>
+          <button id="btn-hud-export-step" class="chrome-btn small hidden" title="Download STEP source file">step</button>
           <button id="btn-hud-copy-name" class="mini-btn" title="Copy part name">copy</button>
         </div>
 
@@ -368,6 +401,7 @@
         <div class="panel-tabs">
           <button class="panel-tab active" data-right-tab="inspect">Inspect</button>
           <button class="panel-tab" data-right-tab="section">Section</button>
+          <button class="panel-tab" data-right-tab="flat" title="Flat pattern of a sheet-metal part, with shop findings and DXF">Flat</button>
           <button class="panel-tab hidden" data-right-tab="pose" title="Kinematic Pose Rig (Daedalus R8)">Pose <span id="pose-tab-badge" class="tab-badge hidden"></span></button>
           <button class="panel-tab" data-right-tab="requests">Requests <span id="tab-req-count" class="tab-badge accent hidden">0</span></button>
         </div>
@@ -422,6 +456,7 @@
                 <input id="quick-note-input" type="text" placeholder="e.g. fillet corner R15, widen bore +0.2mm…" />
                 <button id="btn-add-request" class="primary-btn small">+ add</button>
               </div>
+              <p class="quick-note-hint">Saved in the project, in .cad-ide/requests.json, with the names of the selected parts.</p>
               <label class="checkbox-inline">
                 <input id="chk-include-point" type="checkbox" checked />
                 Include clicked 3D coordinates &amp; active section
@@ -447,6 +482,7 @@
         <div id="right-tab-section" class="panel-body scroll-list">
           <div class="section-controls-head">
             <button id="btn-section-snap-sel" class="mini-btn">snap to selected</button>
+            <button id="btn-section-face" class="mini-btn" title="Click any planar face to align a section plane">Slice on face</button>
             <button id="btn-section-reset" class="mini-btn">clear all cuts</button>
           </div>
 
@@ -644,6 +680,9 @@
           <div id="pose-consts" class="pose-consts"></div>
         </div>
 
+        <!-- Flat Pattern Tab -->
+        <div id="right-tab-flat" class="panel-body scroll-list"></div>
+
         <!-- Change Requests Tab -->
         <div id="right-tab-requests" class="panel-body">
           <div class="req-header">
@@ -690,6 +729,8 @@
       </div>
     </section>
   </div>
+
+  <div id="part-maker-root"></div>
 
   <!-- Open Custom Path Modal -->
   <div id="open-modal" class="modal-backdrop hidden">

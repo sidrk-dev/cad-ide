@@ -2,10 +2,15 @@ import { createCordOverlay } from './cords.js';
 import { catchUp } from './live-parts.js';
 import * as THREE from 'three';
 import { createBomPanel } from './bom.js';
-import { createPartHistory, renderDeltaCard } from './part-history.js';
+import { createPartHistory, renderDeltaCard, computeMeshDeviationColors } from './part-history.js';
+import { createMeasureController, formatMeasurementSummary } from './measure.js';
+import { createRobotPanelController } from './robot-panel.js';
+import { computeForwardKinematics, computeMeshTransforms } from '../lib/robot-kinematics.mjs';
 import { createBookmarksController } from './bookmarks.js';
 import { createVerifyPanel, formatFindingValue, formatPose } from './verify.js';
 import { createCommandPalette } from './command-palette.js';
+import { mountEarlierWork } from './earlier-work.js';
+import { isOtherProject, onOtherProject, projectFetch, projectKey, setProject } from './project-store.js';
 import { createBuildBar } from './build-bar.js';
 import { EXPLODE_MODES, createExplodeController } from './explode.js';
 import { createPrintabilityController } from './printability.js';
@@ -18,6 +23,9 @@ import {
 } from './kinematics.js';
 import { SelectionOrbit } from './selection-orbit.js';
 import { createPartStudio } from './part-studio.js';
+import { mountDesignPanel } from './design-panel.js';
+import { mountFlatView } from './flat-view.js';
+import { mountPartMaker } from './part-maker.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { STLLoader } from 'three/addons/loaders/STLLoader.js';
 import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
@@ -122,7 +130,10 @@ const state = {
   showFasteners: true,
   highlightChanged: false,
   showBeforeGhost: false,
+  showDiffHeatmap: false,
   explodeFactor: 0,
+  renderDirty: true,
+  projectConfig: null,
 
   // Kinematic pose rig
   kinematics: null,
@@ -141,6 +152,7 @@ const state = {
     x: { enabled: false, value: 0, flip: false, min: -100, max: 100 },
     y: { enabled: false, value: 0, flip: false, min: -100, max: 100 },
     z: { enabled: false, value: 0, flip: false, min: -100, max: 100 },
+    face: { enabled: false, arming: false, point: null, normal: null, label: '' },
     showHelpers: true,
     tintInterior: true,
   },
@@ -154,6 +166,7 @@ const state = {
 
   // Measure tool
   measureMode: false,
+  measureModeName: 'distance',
   measurePoints: [],
 
   // Change requests queue
@@ -240,7 +253,12 @@ controls.dampingFactor = 0.085;
 controls.screenSpacePanning = true;
 controls.minDistance = 2;
 controls.maxDistance = 14000;
-controls.addEventListener('start', () => { state.camAnim = null; });
+controls.addEventListener('start', () => { state.camAnim = null; requestRender(); });
+controls.addEventListener('change', () => { requestRender(); });
+
+function requestRender() {
+  state.renderDirty = true;
+}
 
 const assemblyRoot = new THREE.Group();
 scene.add(assemblyRoot);
@@ -251,9 +269,10 @@ scene.add(helperRoot);
 const measureRoot = new THREE.Group();
 scene.add(measureRoot);
 
-const poseGroups = new Map(); // groupIndex (0..16) -> THREE.Group
-const ghostPoseGroups = new Map(); // groupIndex (0..16) -> THREE.Group
+const poseGroups = new Map(); // groupIndex (0..16) or 'link:<id>' -> THREE.Group
+const ghostPoseGroups = new Map(); // groupIndex (0..16) or 'link:<id>' -> THREE.Group
 let currentPoseMatrices = null;
+let robotPose = null; // { partToLink, matrices } of a robot model (robot.kinematics.json or URDF)
 const showCords = document.getElementById('show-cords');
 const cords = createCordOverlay(scene, document.getElementById('pose-cords'), showCords);
 const showWires = document.getElementById('show-wires');
@@ -262,21 +281,32 @@ const wiring = createCordOverlay(scene, document.getElementById('pose-wires'), s
 function refreshCords() {
   wiring.update(state.pose, state.kinematics?.constants, currentPoseMatrices);
   cords.update(state.pose, state.kinematics?.constants, currentPoseMatrices);
+  requestRender();
 }
 showCords.addEventListener('change', refreshCords);
 showWires.addEventListener('change', refreshCords);
 
-function getPoseGroup(groupIndex, isGhost = false) {
-  const key = Number.isInteger(groupIndex) && groupIndex >= 0 && groupIndex < 17 ? groupIndex : -1;
+function linkOfPart(meta) {
+  if (!robotPose) return null;
+  const { partToLink } = robotPose;
+  return partToLink[meta.name] || partToLink[meta.id] || partToLink[meta.file] || null;
+}
+
+function getPoseGroup(meta, isGhost = false) {
   const root = isGhost ? ghostRoot : assemblyRoot;
-  if (key < 0) return root;
+  const link = linkOfPart(meta);
+  const idx = meta.groupIndex;
+  const key = link ? `link:${link}` : Number.isInteger(idx) && idx >= 0 && idx < 17 ? idx : null;
+  if (key === null) return root;
   const map = isGhost ? ghostPoseGroups : poseGroups;
   let g = map.get(key);
   if (!g) {
     g = new THREE.Group();
     g.name = `${isGhost ? 'ghost_' : ''}pose_group_${key}`;
     g.matrixAutoUpdate = false;
-    if (currentPoseMatrices && currentPoseMatrices[key]) {
+    if (link) {
+      g.matrix.fromArray(robotPose.matrices[link]);
+    } else if (currentPoseMatrices && currentPoseMatrices[key]) {
       g.matrix.copy(currentPoseMatrices[key]);
     } else {
       g.matrix.identity();
@@ -289,11 +319,45 @@ function getPoseGroup(groupIndex, isGhost = false) {
   return g;
 }
 
-function attachMeshToPoseGroup(mesh, groupIndex, isGhost = false) {
-  const target = getPoseGroup(groupIndex, isGhost);
+function attachMeshToPoseGroup(mesh, meta, isGhost = false) {
+  const target = getPoseGroup(meta, isGhost);
   if (mesh.parent !== target) {
     target.add(mesh);
   }
+}
+
+// Called by the Robot panel for every new robot and joint position.
+function setRobotPose(robot, pose) {
+  if (state.kinematics?.type === 'daedalus-r8') robot = null; // this model has its own pose panel
+  if (!robot && !robotPose) return;
+  try {
+    robotPose = robot
+      ? { partToLink: computeForwardKinematics(robot, pose).partToLink, matrices: computeMeshTransforms(robot, pose) }
+      : null;
+  } catch (err) {
+    console.warn('Robot pose failed:', err);
+    robotPose = null;
+  }
+  for (const rec of state.parts.values()) {
+    attachMeshToPoseGroup(rec.mesh, rec.meta, false);
+    if (rec.ghostMesh) attachMeshToPoseGroup(rec.ghostMesh, rec.meta, true);
+  }
+  placeLinkGroups();
+  applyExplodeAll();
+  requestRender();
+}
+
+function placeLinkGroups() {
+  for (const map of [poseGroups, ghostPoseGroups]) {
+    for (const [key, g] of map) {
+      const m = typeof key === 'string' && robotPose?.matrices[key.slice(5)];
+      if (!m) continue;
+      g.matrix.fromArray(m);
+      g.matrixWorldNeedsUpdate = true;
+    }
+  }
+  assemblyRoot.updateMatrixWorld(true);
+  ghostRoot.updateMatrixWorld(true);
 }
 
 function resetPoseGroups() {
@@ -306,8 +370,7 @@ function resetPoseGroups() {
     g.matrix.identity();
     g.matrixWorldNeedsUpdate = true;
   }
-  assemblyRoot.updateMatrixWorld(true);
-  ghostRoot.updateMatrixWorld(true);
+  placeLinkGroups();
 }
 
 function applyPoseToScene() {
@@ -391,6 +454,23 @@ const clipPlanes = {
   y: new THREE.Plane(new THREE.Vector3(0, -1, 0), 0),
   z: new THREE.Plane(new THREE.Vector3(0, 0, -1), 0),
 };
+const faceClipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 0);
+const faceSectionGizmo = (() => {
+  const g = new THREE.Group();
+  const planeGeo = new THREE.PlaneGeometry(1, 1);
+  const fillMat = new THREE.MeshBasicMaterial({
+    color: 0x14b8a6,
+    transparent: true,
+    opacity: 0.08,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+  });
+  const borderMat = new THREE.LineBasicMaterial({ color: 0x14b8a6, transparent: true, opacity: 0.78 });
+  g.add(new THREE.Mesh(planeGeo, fillMat), new THREE.LineSegments(new THREE.EdgesGeometry(planeGeo), borderMat));
+  g.visible = false;
+  helperRoot.add(g);
+  return g;
+})();
 const sectionGizmos = {};
 {
   const specs = [
@@ -437,6 +517,7 @@ function getActiveClipPlanes() {
   for (const axis of ['x', 'y', 'z']) {
     if (state.section[axis].enabled) active.push(clipPlanes[axis]);
   }
+  if (state.section.face.enabled) active.push(faceClipPlane);
   return active;
 }
 
@@ -565,7 +646,14 @@ function createGhostMaterial() {
 // ============================================================================
 function normalizeGeometry(raw) {
   if (raw && raw.isBufferGeometry) {
-    if (!raw.attributes.normal) raw.computeVertexNormals();
+    // Some exporters write no normals, or zeros; a surface without a direction would be drawn black.
+    const normals = raw.attributes.normal;
+    let usable = Boolean(normals);
+    for (let i = 0; usable && i < normals.count; i += 1) {
+      const length = Math.hypot(normals.getX(i), normals.getY(i), normals.getZ(i));
+      usable = length > 0.5 && length < 2;
+    }
+    if (!usable) raw.computeVertexNormals();
     raw.computeBoundingBox();
     raw.computeBoundingSphere();
     return raw;
@@ -649,10 +737,16 @@ function addOrUpdatePartMesh(partMeta, geometry, isLiveUpdate = false) {
     }
     const prevGroupIndex = rec.meta.groupIndex;
     rec.meta = { ...rec.meta, ...partMeta };
+    if (rec._heatmapActive) {
+      rec._heatmapActive = false;
+      rec._origColorAttr = null;
+      rec.material.vertexColors = Boolean(rec._origVertexColors);
+      rec.material.needsUpdate = true;
+    }
     rec.mesh.geometry = geometry;
     if (prevGroupIndex !== rec.meta.groupIndex) {
-      attachMeshToPoseGroup(rec.mesh, rec.meta.groupIndex, false);
-      if (rec.ghostMesh) attachMeshToPoseGroup(rec.ghostMesh, rec.meta.groupIndex, true);
+      attachMeshToPoseGroup(rec.mesh, rec.meta, false);
+      if (rec.ghostMesh) attachMeshToPoseGroup(rec.ghostMesh, rec.meta, true);
     }
     rec.bbox = geometry.boundingBox ? geometry.boundingBox.clone() : new THREE.Box3().setFromObject(rec.mesh);
     rec.center = rec.bbox.getCenter(new THREE.Vector3());
@@ -677,7 +771,7 @@ function addOrUpdatePartMesh(partMeta, geometry, isLiveUpdate = false) {
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = partMeta.name;
   mesh.userData.partId = partMeta.id;
-  attachMeshToPoseGroup(mesh, partMeta.groupIndex, false);
+  attachMeshToPoseGroup(mesh, partMeta, false);
 
   const bbox = geometry.boundingBox ? geometry.boundingBox.clone() : new THREE.Box3().setFromObject(mesh);
   const center = bbox.getCenter(new THREE.Vector3());
@@ -747,14 +841,15 @@ function removePartRecord(partId) {
   partStudio?.onPartsChanged();
 }
 
-function clearScene() {
+function clearScene({ clearHistory = true } = {}) {
   posePanel?.stopAnimation();
   for (const id of Array.from(state.parts.keys())) removePartRecord(id);
-  partHistory.clear();
+  if (clearHistory) partHistory.clear();
   state.partOrder = [];
   state.groups = [];
   state.kinematics = null;
   state.pose = { ...HOME_POSE };
+  robotPose = null;
   resetPoseGroups();
   refreshCords();
   explodeCtrl?.clearBlockerTints();
@@ -769,8 +864,17 @@ function clearScene() {
   state.liveAddedIds.clear();
   state.activityLog = [];
   clearMeasurements();
+  clearDiffHeatmap({ silent: true });
+  state.section.face.enabled = false;
+  state.section.face.arming = false;
+  state.section.face.point = null;
+  state.section.face.normal = null;
+  state.section.face.label = '';
+  if (faceSectionGizmo) faceSectionGizmo.visible = false;
+  document.getElementById('btn-section-face')?.classList.remove('active');
   clickPin.visible = false;
   updateSelectionBox();
+  requestRender();
 }
 
 function isPartChanged(rec) {
@@ -814,6 +918,9 @@ function applyPartVisual(rec) {
   }
 
   mat.color.copy(rec.baseColor);
+  if (rec._heatmapActive) {
+    mat.color.setHex(0xffffff);
+  }
   mat.emissive.setHex(0x000000);
   mat.emissiveIntensity = 0;
   mat.wireframe = state.renderMode === 'wire';
@@ -846,11 +953,11 @@ function applyPartVisual(rec) {
   }
 
   if (isSel) {
-    if (!rec.tintColor) {
+    if (!rec.tintColor && !rec._heatmapActive) {
       mat.color.lerp(new THREE.Color(pal.selectColor), 0.42);
       mat.emissive.set(pal.selectEmissive);
     }
-    mat.emissiveIntensity = 0.40;
+    mat.emissiveIntensity = rec._heatmapActive ? 0.16 : 0.40;
     if (opacity < 0.85 && !rec.ghosted) { opacity = 0.94; transparent = opacity < 1; }
   } else if (isHover) {
     mat.emissive.set(pal.hoverEmissive);
@@ -877,6 +984,7 @@ function applyPartVisual(rec) {
 function applyAllVisuals() {
   for (const rec of state.parts.values()) applyPartVisual(rec);
   updateSelectionBox();
+  requestRender();
 }
 
 function updateSelectionBox() {
@@ -908,6 +1016,8 @@ let partIdentityCtrl = null;
 let partStudio = null;
 let posePanel = null;
 let commandPalette = null;
+let measureCtrl = null;
+let robotPanelCtrl = null;
 let loadSeq = 0;
 
 function applyExplodeForPart(rec) {
@@ -967,13 +1077,131 @@ async function refreshGhostForPart(rec) {
   if (!rec.ghostMesh) {
     rec.ghostMesh = new THREE.Mesh(ghostGeo, createGhostMaterial());
     rec.ghostMesh.raycast = () => {};
-    attachMeshToPoseGroup(rec.ghostMesh, rec.meta.groupIndex, true);
+    attachMeshToPoseGroup(rec.ghostMesh, rec.meta, true);
   } else if (rec.ghostMesh.geometry !== ghostGeo) {
     rec.ghostMesh.geometry = ghostGeo;
   }
   rec.ghostMesh.position.copy(rec.mesh.position);
   rec.ghostMesh.material.clippingPlanes = getActiveClipPlanes();
   rec.ghostMesh.visible = state.showBeforeGhost && isPartEffectivelyVisible(rec);
+}
+
+async function ensurePrevGeometryForPart(rec) {
+  let prevGeo = rec.prevGeometry || rec.gitHeadGeometry;
+  if (!prevGeo && rec.meta.canGitDiff && state.currentModelId) {
+    const modelAtStart = state.currentModelId;
+    try {
+      const url = `/api/git-head-mesh?model=${encodeURIComponent(modelAtStart)}&file=${encodeURIComponent(rec.meta.file)}`;
+      const loaded = await fetchGeometry(url, rec.meta.format);
+      if (state.currentModelId !== modelAtStart || state.parts.get(rec.id) !== rec) {
+        if (loaded?.multiMeshes) {
+          for (const sub of loaded.multiMeshes) sub.geometry?.dispose();
+        } else {
+          loaded?.dispose?.();
+        }
+        return null;
+      }
+      if (loaded && !loaded.multiMeshes) {
+        rec.gitHeadGeometry = loaded;
+        prevGeo = rec.prevGeometry || loaded;
+      }
+    } catch {}
+  }
+  return prevGeo || null;
+}
+
+function clearDiffHeatmap({ silent = false } = {}) {
+  let cleared = 0;
+  for (const rec of state.parts.values()) {
+    if (!rec._heatmapActive) continue;
+    const geom = rec.mesh?.geometry;
+    if (geom) {
+      if (rec._origColorAttr) geom.setAttribute('color', rec._origColorAttr);
+      else geom.deleteAttribute('color');
+    }
+    rec.material.vertexColors = Boolean(rec._origVertexColors);
+    rec.material.needsUpdate = true;
+    rec._heatmapActive = false;
+    rec._origColorAttr = null;
+    applyPartVisual(rec);
+    cleared++;
+  }
+  if (!silent && cleared > 0) requestRender();
+}
+
+async function applyDiffHeatmap() {
+  if (!state.showDiffHeatmap) {
+    clearDiffHeatmap();
+    return;
+  }
+  const candidates = [];
+  for (const rec of state.parts.values()) {
+    if (rec.prevGeometry || rec.gitHeadGeometry || rec.meta.canGitDiff) {
+      candidates.push(rec);
+    }
+  }
+  if (candidates.length === 0) {
+    showToast('heatmap: no previous or Git HEAD geometry available for changed parts');
+    return;
+  }
+
+  let applied = 0;
+  let globalMin = Infinity;
+  let globalMax = -Infinity;
+  let totalSumSq = 0;
+  let totalVerts = 0;
+
+  await Promise.all(candidates.map(async (rec) => {
+    const prevGeo = await ensurePrevGeometryForPart(rec);
+    if (!state.showDiffHeatmap || state.parts.get(rec.id) !== rec || !prevGeo) return;
+    const currGeo = rec.mesh?.geometry;
+    const currPos = currGeo?.attributes?.position;
+    if (!currPos || currPos.count === 0) return;
+
+    const dev = computeMeshDeviationColors(currGeo, prevGeo);
+    if (!rec._heatmapActive) {
+      rec._origColorAttr = currGeo.getAttribute('color') || null;
+      rec._origVertexColors = Boolean(rec.material.vertexColors);
+    }
+    currGeo.setAttribute('color', new THREE.BufferAttribute(dev.colors, 3));
+    rec.material.vertexColors = true;
+    rec.material.color.setHex(0xffffff);
+    rec.material.needsUpdate = true;
+    rec._heatmapActive = true;
+    applyPartVisual(rec);
+
+    if (dev.minMm < globalMin) globalMin = dev.minMm;
+    if (dev.maxMm > globalMax) globalMax = dev.maxMm;
+    totalSumSq += dev.rmsMm * dev.rmsMm * currPos.count;
+    totalVerts += currPos.count;
+    applied++;
+  }));
+
+  if (!state.showDiffHeatmap) {
+    clearDiffHeatmap();
+    return;
+  }
+  requestRender();
+  if (applied > 0 && totalVerts > 0) {
+    const rms = Math.sqrt(totalSumSq / totalVerts);
+    showToast(
+      `heatmap (${applied} part${applied === 1 ? '' : 's'}): min ${globalMin.toFixed(2)} / max ${globalMax.toFixed(2)} / RMS ${rms.toFixed(2)} mm`
+    );
+  } else {
+    showToast('heatmap: no diff geometries found to compare');
+  }
+}
+
+async function toggleDiffHeatmap() {
+  state.showDiffHeatmap = !state.showDiffHeatmap;
+  document.getElementById('btn-diff-heatmap')?.classList.toggle('active-diff', state.showDiffHeatmap);
+  if (state.showDiffHeatmap) {
+    await applyDiffHeatmap();
+  } else {
+    clearDiffHeatmap();
+    applyAllVisuals();
+    showToast('heatmap cleared');
+  }
 }
 
 async function refreshAllGhosts() {
@@ -1007,11 +1235,35 @@ function setLoadProgress(done, total, label) {
   loadBarLabel.textContent = label || `loading parts… ${done}/${total} (${pct}%)`;
 }
 
+let leaving = false;
+/**
+ * A server that was started again for another project answers on the same address, and its models can have
+ * the same names. Then nothing of this page fits any more: a sketch that is open is kept with its own
+ * project, and the page loads itself again and says so. Returns true when that happens.
+ */
+function leftProject(id) {
+  if (leaving || !isOtherProject(id)) return leaving;
+  leaving = true;
+  disconnectSSE();
+  let sketch = null;
+  try {
+    if (partStudio?.isSketching()) sketch = partStudio.finishSketch(true, { disk: false });
+  } finally {
+    history.replaceState({ otherProject: true, sketch }, '');
+    location.reload();
+  }
+  return true;
+}
+
+onOtherProject(leftProject);
+
 async function loadModelsList(selectAfter = null) {
   try {
     const resp = await fetch('/api/models', { cache: 'no-store' });
     const data = await resp.json();
+    if (leftProject(data.project)) return;
     state.models = data.models || [];
+    setProject(data.project);
   } catch {
     state.models = [];
   }
@@ -1053,7 +1305,7 @@ async function loadModelsList(selectAfter = null) {
   }
 }
 
-const partHistory = createPartHistory({ maxRevisions: 8 });
+let partHistory = createPartHistory({ maxRevisions: 8 });
 const modelLoadedListeners = new Set();
 const partsChangedListeners = new Set();
 const verifyChangedListeners = new Set();
@@ -1113,10 +1365,13 @@ function syncPartIndex() {
 async function loadModel(modelId) {
   const seq = ++loadSeq;
   disconnectSSE();
-  clearScene();
+  clearScene({ clearHistory: false });
+  partHistory = createPartHistory({ maxRevisions: 8, storageKey: projectKey('', modelId) });
   state.currentModelId = modelId;
+  state.projectConfig = null;
   hardwarePanel.setModel(modelId, null);
   partIdentityCtrl?.setBom(modelId, null);
+  printabilityCtrl?.setDfmReport(null);
   emptyWorkspaceEl.classList.add('hidden');
 
   setLoadProgress(0, 100, 'scanning cad model…');
@@ -1124,13 +1379,14 @@ async function loadModel(modelId) {
   if (seq !== loadSeq || modelId !== state.currentModelId) return;
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({ error: 'Failed to load model' }));
+    if (leftProject(err.project)) return;
     setLoadProgress(1, 1);
     emitModelLoaded({ modelId: null, meta: null, parts: [] });
     showToast(`error: ${err.error || resp.statusText}`);
     return;
   }
   const meta = await resp.json();
-  if (seq !== loadSeq || modelId !== state.currentModelId) return;
+  if (leftProject(meta.project) || seq !== loadSeq || modelId !== state.currentModelId) return;
   state.currentModelMeta = meta;
   state.kinematics = meta.kinematics?.type === 'daedalus-r8' ? meta.kinematics : null;
   hardwarePanel.setModel(modelId, meta.bom);
@@ -1199,8 +1455,131 @@ async function loadModel(modelId) {
   updateChangedBadges();
   renderInspector();
   connectSSE(modelId);
+  loadRoboticsData(modelId);
   emitPartsChanged({ modelId, initial: true, added: Array.from(state.parts.keys()), modified: [], removed: [] });
   emitModelLoaded({ modelId, meta, parts: Array.from(state.parts.values()) });
+}
+
+function updateRobotTabBadge(gatesArr = null, reqCount = 0) {
+  const badge = document.getElementById('robot-badge');
+  if (!badge) return;
+  const list = Array.isArray(gatesArr) ? gatesArr : [];
+  const fails = list.filter(g => g && (g.status === 'FAIL' || g.status === 'CARRIED_FAIL')).length;
+  const warns = list.filter(g => g && g.status === 'WARN').length;
+  if (fails > 0) {
+    badge.textContent = String(fails);
+    badge.className = 'tab-badge error';
+    badge.title = `${fails} failing verification gate(s)`;
+  } else if (warns > 0) {
+    badge.textContent = String(warns);
+    badge.className = 'tab-badge warn';
+    badge.title = `${warns} warning gate(s)`;
+  } else if (reqCount > 0) {
+    badge.textContent = String(reqCount);
+    badge.className = 'tab-badge accent';
+    badge.title = `${reqCount} queued agent request(s)`;
+  } else {
+    badge.className = 'tab-badge hidden';
+    badge.textContent = '';
+  }
+}
+
+async function safeFetchJson(url, opts) {
+  try {
+    const resp = await fetch(url, opts || { cache: 'no-store' });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+/** Like fetch, but rejects with the server's own words and code. */
+async function strictJson(url, opts) {
+  let resp;
+  try {
+    resp = await projectFetch(url, opts || { cache: 'no-store' });
+  } catch {
+    throw new Error('The server did not answer. Is it still running?');
+  }
+  const data = await resp.json().catch(() => null);
+  if (!resp.ok) throw Object.assign(new Error(data?.error || `The server answered with ${resp.status}`), { code: data?.code, reason: data?.reason });
+  return data;
+}
+const strictPost = (url, body) => strictJson(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) });
+
+async function persistRequestToServer({ text, parts = [], kind = 'note' }) {
+  try {
+    const resp = await projectFetch('/api/requests', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: String(text || '').trim(), parts, kind }),
+    });
+    if (resp.ok) robotPanelCtrl?.refreshQueue?.();
+    else showToast('the request is only in this tab: the server did not save it');
+  } catch {
+    // Non-blocking: local queue already updated
+  }
+}
+
+async function captureAndUploadViewport({ requestId = null, name = null, view = null } = {}) {
+  try {
+    if (view && ['iso', 'front', 'right', 'top', 'back', 'left', 'bottom'].includes(view)) {
+      fitCamera(view, false);
+    }
+    renderer.render(scene, activeCamera);
+    const pngBase64 = renderer.domElement.toDataURL('image/png');
+    const payload = {
+      requestId,
+      model: state.currentModelId || null,
+      name: name || null,
+      pngBase64,
+      camera: {
+        position: activeCamera.position.toArray(),
+        target: controls.target.toArray(),
+        projection: state.projection,
+      },
+    };
+    const resp = await projectFetch('/api/capture', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch (err) {
+    console.warn('Viewport capture failed:', err);
+    return null;
+  }
+}
+
+async function loadRoboticsData(modelId) {
+  if (!modelId) return;
+  const q = `?model=${encodeURIComponent(modelId)}`;
+  const [cfg, rob, harn, ecad, gates, reqs, sketches, dfm] = await Promise.all([
+    safeFetchJson(`/api/config${q}`),
+    safeFetchJson(`/api/robot-kinematics${q}`),
+    safeFetchJson(`/api/harness${q}`),
+    safeFetchJson(`/api/ecad${q}`),
+    safeFetchJson(`/api/gates${q}`),
+    safeFetchJson(`/api/requests`),
+    safeFetchJson(`/api/sketches`),
+    safeFetchJson(`/api/dfm${q}`),
+  ]);
+  if (state.currentModelId !== modelId) return;
+
+  if (cfg) state.projectConfig = cfg;
+  if (dfm) printabilityCtrl?.setDfmReport(dfm);
+
+  if (robotPanelCtrl) {
+    robotPanelCtrl.setRobot(rob?.links && rob?.joints ? rob : null);
+    robotPanelCtrl.setHarnessData(harn);
+    robotPanelCtrl.setEcadData(ecad);
+    robotPanelCtrl.setGatesData(gates);
+
+    // Let robotPanelCtrl refresh requests & sketches from the server APIs
+    if (reqs || sketches) robotPanelCtrl.refreshQueue();
+  }
 }
 
 function recomputeBounds(resetSections = false) {
@@ -1311,7 +1690,33 @@ function connectSSE(modelId) {
     try {
       const data = JSON.parse(event.data);
       emitBuildStatus(data);
+      if (data?.running === false) refreshDesign(); // it may have built what a merge left to build
     } catch {}
+  });
+  for (const evName of ['requests_changed', 'sketches_changed', 'captures_changed']) {
+    es.addEventListener(evName, (event) => {
+      if (es !== state.sse) return;
+      let data = {};
+      try { data = JSON.parse(event.data); } catch {}
+      robotPanelCtrl?.handleSseEvent({ type: evName, ...data });
+    });
+  }
+  es.addEventListener('design_changed', () => { if (es === state.sse) refreshDesign(); });
+  es.addEventListener('robotics_changed', (event) => {
+    if (es !== state.sse || state.currentModelId !== modelId) return;
+    try {
+      if (JSON.parse(event.data).modelId === modelId) loadRoboticsData(modelId);
+    } catch {}
+  });
+  es.addEventListener('capture_requested', (event) => {
+    if (es !== state.sse) return;
+    let data = {};
+    try { data = JSON.parse(event.data); } catch {}
+    captureAndUploadViewport({
+      requestId: data.requestId || null,
+      name: data.name || null,
+      view: data.view || null,
+    });
   });
   // Preserve delivery order across long mesh downloads and reconnects.
   let changes = Promise.resolve();
@@ -1330,6 +1735,7 @@ function connectSSE(modelId) {
 
   es.addEventListener('connected', (event) => {
     if (es !== state.sse || state.currentModelId !== modelId) return;
+    if (leftProject(JSON.parse(event.data).project)) return;
     refreshBom(event);
     try {
       const data = JSON.parse(event.data);
@@ -1367,8 +1773,8 @@ function connectSSE(modelId) {
         const prevGroupIndex = rec.meta.groupIndex;
         rec.meta = { ...rec.meta, ...m };
         if (prevGroupIndex !== rec.meta.groupIndex) {
-          attachMeshToPoseGroup(rec.mesh, rec.meta.groupIndex, false);
-          if (rec.ghostMesh) attachMeshToPoseGroup(rec.ghostMesh, rec.meta.groupIndex, true);
+          attachMeshToPoseGroup(rec.mesh, rec.meta, false);
+          if (rec.ghostMesh) attachMeshToPoseGroup(rec.ghostMesh, rec.meta, true);
         }
         rec.baseColor.set(m.color || '#8aa2b8');
         applyPartVisual(rec);
@@ -1434,6 +1840,7 @@ function connectSSE(modelId) {
 
     applyAllVisuals();
     if (state.showBeforeGhost) await refreshAllGhosts();
+    if (state.showDiffHeatmap) await applyDiffHeatmap();
     if (es !== state.sse || state.currentModelId !== modelId) return;
     renderPartsTree();
     renderChangesPanel();
@@ -1454,6 +1861,8 @@ function connectSSE(modelId) {
     if (es !== state.sse) return;
     livePill.className = 'live-pill error';
     liveText.textContent = 'reconnecting';
+    // The server answers, but does not have this model: perhaps it shows another project now.
+    if (es.readyState === EventSource.CLOSED) fetch('/api/models', { cache: 'no-store' }).then((r) => r.json()).then((data) => leftProject(data.project)).catch(() => {});
   };
 }
 
@@ -1477,6 +1886,7 @@ function animateCameraTo(toPos, toTarget, toOrthoHalfH = null, animate = true) {
       orthoCamera.updateProjectionMatrix();
     }
     controls.updateView();
+    requestRender();
     return;
   }
 
@@ -1490,6 +1900,7 @@ function animateCameraTo(toPos, toTarget, toOrthoHalfH = null, animate = true) {
     fromHalfH: (orthoCamera.top - orthoCamera.bottom) / (2 * orthoCamera.zoom),
     toHalfH: toOrthoHalfH,
   };
+  requestRender();
 }
 
 function setUpAxis(axis, refit = true) {
@@ -1540,6 +1951,7 @@ function setProjection(mode) {
   controls.object = activeCamera;
   controls.target.copy(target);
   controls.updateView();
+  requestRender();
 }
 
 function directionForPreset(preset) {
@@ -1678,6 +2090,19 @@ function updateClippingPlanes() {
 
   sharedUniforms.uTintInterior.value = state.section.tintInterior ? 1.0 : 0.0;
 
+  if (state.section.face.enabled && state.section.face.point && state.section.face.normal) {
+    faceSectionGizmo.visible = state.section.showHelpers;
+    faceSectionGizmo.scale.set(span, span, 1);
+    faceSectionGizmo.position.copy(state.section.face.point);
+    faceSectionGizmo.quaternion.setFromUnitVectors(
+      new THREE.Vector3(0, 0, 1),
+      state.section.face.normal.clone().normalize()
+    );
+    activeLabels.push(state.section.face.label || 'face plane');
+  } else {
+    faceSectionGizmo.visible = false;
+  }
+
   const active = getActiveClipPlanes();
   cords.clip(active);
   wiring.clip(active);
@@ -1687,6 +2112,7 @@ function updateClippingPlanes() {
     if (rec.ghostMesh) rec.ghostMesh.material.clippingPlanes = active;
   }
   printabilityCtrl?.syncClippingPlanes(active);
+  requestRender();
 
   const secHud = document.getElementById('section-hud');
   const dotSec = document.getElementById('dot-section');
@@ -1708,6 +2134,9 @@ function getActiveSectionSummary() {
   for (const axis of ['x', 'y', 'z']) {
     const cfg = state.section[axis];
     if (cfg.enabled) parts.push(`${axis.toUpperCase()} ${cfg.flip ? '>=' : '<='} ${cfg.value.toFixed(1)} mm`);
+  }
+  if (state.section.face.enabled) {
+    parts.push(state.section.face.label || 'face-aligned plane');
   }
   return parts.join(', ');
 }
@@ -1776,6 +2205,10 @@ canvas.addEventListener('pointermove', (e) => {
     partIdentityCtrl?.clearHoverTooltip();
     return;
   }
+  if (state.measureMode && measureCtrl?.isActive()) {
+    const snap = measureCtrl.handlePointerMove(e.clientX, e.clientY);
+    renderMeasureHud(snap);
+  }
   const hit = pickAtClient(e.clientX, e.clientY);
   const nextHover = hit ? hit.partId : null;
   if (nextHover !== state.hoveredId) {
@@ -1784,6 +2217,7 @@ canvas.addEventListener('pointermove', (e) => {
     if (prev) applyPartVisual(prev);
     const curr = nextHover ? state.parts.get(nextHover) : null;
     if (curr) applyPartVisual(curr);
+    requestRender();
   }
   updateHoverPill(nextHover);
   partIdentityCtrl?.onHoverChanged(nextHover ? state.parts.get(nextHover) : null);
@@ -1806,8 +2240,35 @@ canvas.addEventListener('pointerup', (e) => {
   if (dist > 5) return;
 
   const hit = pickAtClient(e.clientX, e.clientY);
+  if (state.section.face.arming) {
+    if (hit && hit.faceNormal) {
+      const rec = state.parts.get(hit.partId);
+      const worldNormal = hit.faceNormal.clone();
+      if (rec?.mesh) worldNormal.transformDirection(rec.mesh.matrixWorld);
+      worldNormal.normalize();
+      faceClipPlane.setFromNormalAndCoplanarPoint(worldNormal.clone().negate(), hit.point);
+      state.section.face.enabled = true;
+      state.section.face.arming = false;
+      state.section.face.point = hit.point.clone();
+      state.section.face.normal = worldNormal;
+      state.section.face.label = `face (${rec?.meta?.name || 'mesh'})`;
+      document.getElementById('btn-section-face')?.classList.remove('active');
+      canvas.style.cursor = 'default';
+      updateClippingPlanes();
+      showToast(`face-aligned section on ${rec?.meta?.name || 'mesh'}`);
+    } else {
+      showToast('click a planar mesh face to slice');
+    }
+    return;
+  }
   if (state.measureMode) {
-    if (hit) addMeasurePoint(hit.point, state.parts.get(hit.partId)?.meta.name || 'Point');
+    if (measureCtrl?.isActive()) {
+      const added = measureCtrl.handlePointerClick(e.clientX, e.clientY);
+      renderMeasureHud(null, added);
+      if (hit && !added && measureCtrl.getMode() === 'diameter') showToast('no hole or arc here: click its edge');
+    } else if (hit) {
+      addMeasurePoint(hit.point, state.parts.get(hit.partId)?.meta.name || 'Point');
+    }
     return;
   }
   if (printabilityCtrl?.isWallProbeMode()) {
@@ -1900,26 +2361,150 @@ function updateHoverPill(partId) {
 // ============================================================================
 // Measurement Tool
 // ============================================================================
+function renderMeasureHud(hoverSnap = null, justAdded = null) {
+  const mode = measureCtrl?.getMode() || state.measureModeName || 'distance';
+  document.querySelectorAll('#measure-hud [data-measure-mode]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.measureMode === mode);
+  });
+
+  const snapBadge = document.getElementById('measure-snap-badge');
+  if (snapBadge) {
+    if (hoverSnap && hoverSnap.kind) {
+      const extra = hoverSnap.kind === 'hole-center' && hoverSnap.diameterMm
+        ? ` Ø${Number(hoverSnap.diameterMm).toFixed(2)}`
+        : '';
+      snapBadge.textContent = `${hoverSnap.kind}${extra}`;
+      snapBadge.className = `measure-snap-badge snap-${hoverSnap.kind}`;
+    } else {
+      snapBadge.className = 'measure-snap-badge hidden';
+      snapBadge.textContent = '';
+    }
+  }
+
+  const readout = document.getElementById('measure-readout');
+  const pinnedListEl = document.getElementById('measure-pinned-list');
+  const sendBtn = document.getElementById('btn-measure-send');
+  const copyBtn = document.getElementById('btn-measure-copy');
+
+  const items = measureCtrl ? measureCtrl.getMeasurements() : [];
+  const latest = justAdded || (items.length ? items[items.length - 1] : null);
+
+  if (latest) {
+    const txt = formatMeasurementSummary(latest);
+    state.lastMeasureText = txt;
+    state.lastMeasureParts = Array.isArray(latest.partNames) ? latest.partNames : [];
+    readout.textContent = txt;
+    copyBtn?.classList.remove('hidden');
+    sendBtn?.classList.remove('hidden');
+  } else if (state.measurePoints.length === 0) {
+    const hint = mode === 'diameter'
+      ? 'Hover & click a hole/arc edge to measure Ø'
+      : mode === 'angle'
+      ? 'Click 3 points (vertex second) for angle…'
+      : mode === 'gap'
+      ? 'Click 2 parallel planar faces for gap…'
+      : 'Click first point on any part…';
+    readout.textContent = hint;
+    if (items.length === 0) {
+      copyBtn?.classList.add('hidden');
+      sendBtn?.classList.add('hidden');
+    }
+  }
+
+  if (pinnedListEl) {
+    pinnedListEl.innerHTML = '';
+    pinnedListEl.classList.toggle('hidden', items.length === 0);
+    for (const m of items) {
+      const row = document.createElement('div');
+      row.className = 'measure-pinned-item';
+      const label = document.createElement('span');
+      label.className = 'measure-pinned-text';
+      label.textContent = formatMeasurementSummary(m);
+      const sendOne = document.createElement('button');
+      sendOne.type = 'button';
+      sendOne.className = 'mini-btn';
+      sendOne.textContent = 'req';
+      sendOne.title = 'Send measurement to agent request queue';
+      sendOne.addEventListener('click', () => {
+        const txt = formatMeasurementSummary(m);
+        sendMeasureTextToRequest(txt, m.partNames || []);
+      });
+      const delOne = document.createElement('button');
+      delOne.type = 'button';
+      delOne.className = 'mini-btn';
+      delOne.textContent = '×';
+      delOne.title = 'Remove measurement';
+      delOne.addEventListener('click', () => {
+        measureCtrl?.removeMeasurement(m.id);
+        renderMeasureHud();
+      });
+      row.append(label, sendOne, delOne);
+      pinnedListEl.appendChild(row);
+    }
+  }
+}
+
+function sendMeasureTextToRequest(text, partNames = []) {
+  const summary = String(text || '').trim();
+  if (!summary) return;
+  const uniqueParts = [...new Set(partNames.filter(Boolean))];
+  state.requests.push({
+    uid: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
+    partId: null,
+    partName: uniqueParts.length ? uniqueParts.join(' ↔ ') : 'Measurement',
+    group: 'Measure',
+    file: state.currentModelMeta?.label || '',
+    source: null,
+    bboxText: '',
+    centerText: '',
+    point: null,
+    sectionText: getActiveSectionSummary(),
+    note: summary,
+  });
+  renderRequestsPanel();
+  persistRequestToServer({ text: summary, parts: uniqueParts, kind: 'measurement' });
+  showToast('measurement sent to request queue');
+}
+
 function setMeasureMode(on) {
   if (on && printabilityCtrl?.isWallProbeMode()) {
     printabilityCtrl.setWallProbeMode(false, { silent: true });
+  }
+  if (on && state.section.face.arming) {
+    state.section.face.arming = false;
+    document.getElementById('btn-section-face')?.classList.remove('active');
   }
   state.measureMode = on;
   document.getElementById('btn-tool-measure').classList.toggle('active', on);
   document.getElementById('measure-hud').classList.toggle('hidden', !on);
   canvas.style.cursor = on ? 'crosshair' : (printabilityCtrl?.isWallProbeMode() ? 'crosshair' : 'default');
-  if (!on) clearMeasurements();
+  if (on) {
+    measureCtrl?.setMode(state.measureModeName || 'distance');
+    renderMeasureHud();
+  } else {
+    measureCtrl?.disable();
+    clearMeasurements();
+  }
+  requestRender();
 }
 
 function clearMeasurements() {
   state.measurePoints = [];
+  state.lastMeasureText = '';
+  state.lastMeasureParts = [];
   while (measureRoot.children.length > 0) {
     const c = measureRoot.children.pop();
     c.geometry?.dispose();
     c.material?.dispose();
   }
-  document.getElementById('measure-readout').textContent = 'Click first point on any part…';
-  document.getElementById('btn-measure-copy').classList.add('hidden');
+  measureCtrl?.clearMeasurements();
+  const readout = document.getElementById('measure-readout');
+  if (readout) readout.textContent = 'Click first point on any part…';
+  document.getElementById('btn-measure-copy')?.classList.add('hidden');
+  document.getElementById('btn-measure-send')?.classList.add('hidden');
+  const pinnedListEl = document.getElementById('measure-pinned-list');
+  if (pinnedListEl) { pinnedListEl.innerHTML = ''; pinnedListEl.classList.add('hidden'); }
+  requestRender();
 }
 
 function addMeasurePoint(pt, partName) {
@@ -2270,6 +2855,16 @@ function renderInspector() {
       const label = ids.length > 1 ? `export ${ids.length} .stl` : 'export .stl';
       hudStlBtn.lastChild.textContent = ' ' + label;
     }
+    const hudStepBtn = document.getElementById('btn-hud-export-step');
+    if (hudStepBtn) {
+      const hasStep = Boolean(
+        state.currentModelMeta?.format === 'step' ||
+        state.currentModelMeta?.kind === 'step' ||
+        primary.meta?.format === 'step' ||
+        /\.step$|\.stp$/i.test(primary.meta?.source || primary.meta?.file || '')
+      );
+      hudStepBtn.classList.toggle('hidden', !hasStep);
+    }
   }
   partIdentityCtrl?.updateSelectionHud(selectedRecs, primary);
 
@@ -2284,7 +2879,10 @@ function renderInspector() {
   document.getElementById('insp-sub').textContent = subBits.join(' · ');
 
   partIdentityCtrl?.renderIdentityCard(selectedRecs, primary);
-  renderDeltaCard(document.getElementById('insp-delta-card'), partHistory, primary.id);
+  renderDeltaCard(document.getElementById('insp-delta-card'), partHistory, primary.id, {
+    densityGCm3: primary.meta.densityGCm3,
+    material: primary.meta.material,
+  });
   explodeCtrl?.renderAssemblyCard(primary);
   printabilityCtrl?.renderPrintCard(primary);
 
@@ -2372,6 +2970,15 @@ function addRequestForSelected() {
 
   input.value = '';
   renderRequestsPanel();
+  const reqNames = Array.from(state.selectedIds).map(id => state.parts.get(id)?.meta.name).filter(Boolean);
+  persistRequestToServer({
+    text: [
+      note || `(inspect / modify ${reqNames.join(', ') || 'part'})`,
+      state.requests.at(-1)?.point && `Point: ${state.requests.at(-1).point}`,
+      sectionText && `Section: ${sectionText}`,
+    ].filter(Boolean).join('\n'),
+    parts: reqNames,
+  });
   showToast(`added to requests (${state.requests.length} total)`);
 }
 
@@ -2484,7 +3091,9 @@ function switchLeftTab(tab) {
   for (const pane of document.querySelectorAll('#left-panel > .panel-body')) {
     pane.classList.toggle('active', pane.id === 'left-tab-' + tab);
   }
+  document.getElementById('left-panel').classList.toggle('is-wide', tab === 'design');
   document.getElementById('left-panel').classList.remove('collapsed');
+  if (tab === 'design') refreshDesign();
   resizeViewport();
 }
 document.querySelectorAll('[data-left-tab]').forEach(btn => {
@@ -2497,12 +3106,53 @@ function switchRightTab(tab) {
   for (const pane of document.querySelectorAll('#right-panel > .panel-body')) {
     pane.classList.toggle('active', pane.id === `right-tab-${target}`);
   }
+  document.getElementById('right-panel').classList.toggle('is-wide', target === 'flat');
   document.getElementById('right-panel').classList.remove('collapsed');
+  if (target === 'flat') refreshFlat();
   resizeViewport();
 }
 document.querySelectorAll('[data-right-tab]').forEach(btn => {
   btn.addEventListener('click', () => switchRightTab(btn.dataset.rightTab));
 });
+
+// Design review, flat pattern and part window: made on first use, and read again only while they are shown.
+let designPanel = null;
+function refreshDesign() {
+  const pane = document.getElementById('left-tab-design');
+  if (!pane.classList.contains('active')) return;
+  if (designPanel) designPanel.refresh();
+  else designPanel = mountDesignPanel(pane, { fetchJson: strictJson, postJson: strictPost, onSelectParts: showPartsByName });
+}
+
+let flatView = null;
+function refreshFlat() {
+  const pane = document.getElementById('right-tab-flat');
+  if (!pane.classList.contains('active')) return;
+  const target = { modelId: state.currentModelId, partId: viewerApi.getPrimarySelectedPart()?.id ?? null };
+  if (flatView) flatView.update(target);
+  else flatView = mountFlatView(pane, { fetchJson: strictJson, postJson: strictPost, ...target });
+}
+
+/** Select and frame parts; say so when the open model does not have them. */
+function showPartsByName(names) {
+  const found = names.filter((name) => viewerApi.getPartByName(name));
+  if (found.length) viewerApi.locatePartsByName(found);
+  const lost = names.filter((name) => !found.includes(name));
+  if (lost.length) showToast(`not in this model: ${lost.join(', ')}`);
+}
+
+const partMaker = mountPartMaker(document.getElementById('part-maker-root'), {
+  fetchJson: strictJson,
+  postJson: strictPost,
+  async onShow(name) {
+    await loadModelsList('parts/out');
+    showPartsByName([name]);
+    switchRightTab('flat');
+  },
+});
+document.getElementById('btn-part-maker').addEventListener('click', () => partMaker.open());
+document.getElementById('btn-welcome-part').addEventListener('click', () => partMaker.open());
+window.addEventListener('focus', () => refreshDesign()); // cards may have been edited in another program
 
 function toggleLeftPanel() {
   document.getElementById('left-panel').classList.toggle('collapsed');
@@ -2556,7 +3206,7 @@ async function confirmOpenPath() {
   btn.textContent = 'opening…';
   btn.disabled = true;
   try {
-    const resp = await fetch('/api/models/open', {
+    const resp = await projectFetch('/api/models/open', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: p }),
@@ -2616,6 +3266,21 @@ document.getElementById('btn-measure-exit').addEventListener('click', () => setM
 document.getElementById('btn-measure-copy').addEventListener('click', () => {
   copyText(document.getElementById('measure-readout').textContent, 'measurement copied');
 });
+document.getElementById('btn-measure-send')?.addEventListener('click', () => {
+  const txt = state.lastMeasureText || document.getElementById('measure-readout')?.textContent || '';
+  if (txt) sendMeasureTextToRequest(txt, state.lastMeasureParts || []);
+});
+document.querySelectorAll('#measure-hud [data-measure-mode]').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const mode = btn.dataset.measureMode;
+    state.measureModeName = mode;
+    if (!state.measureMode) setMeasureMode(true);
+    else {
+      measureCtrl?.setMode(mode);
+      renderMeasureHud();
+    }
+  });
+});
 
 function toggleFasteners() {
   state.showFasteners = !state.showFasteners;
@@ -2642,6 +3307,7 @@ async function toggleBeforeGhost() {
   if (state.showBeforeGhost) showToast('showing before (previous / git head) ghost');
 }
 document.getElementById('btn-before-ghost').addEventListener('click', toggleBeforeGhost);
+document.getElementById('btn-diff-heatmap')?.addEventListener('click', toggleDiffHeatmap);
 
 // Search & filters
 const searchInput = document.getElementById('part-search');
@@ -2869,6 +3535,19 @@ document.getElementById('btn-export-stl').addEventListener('click', () => export
 document.getElementById('btn-export-3mf').addEventListener('click', () => exportSelectedMesh('3mf'));
 document.getElementById('btn-hud-export-stl').addEventListener('click', () => exportSelectedMesh('stl'));
 document.getElementById('btn-hud-export-3mf').addEventListener('click', () => exportSelectedMesh('3mf'));
+document.getElementById('btn-hud-export-step')?.addEventListener('click', () => {
+  if (!state.currentModelId) return;
+  const ids = Array.from(state.selectedIds);
+  const qs = new URLSearchParams({ model: state.currentModelId, format: 'step' });
+  if (ids.length) qs.set('parts', ids.join(','));
+  const a = document.createElement('a');
+  a.href = `/api/export?${qs.toString()}`;
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast('downloading STEP source…');
+});
 document.getElementById('btn-hud-copy-name').addEventListener('click', () => {
   const names = Array.from(state.selectedIds).map(id => state.parts.get(id)?.meta.name).filter(Boolean);
   if (names.length) copyText(names.join(', '), `copied: ${names.join(', ')}`);
@@ -2926,11 +3605,32 @@ function snapSectionToSelected() {
 
 function clearAllSections() {
   for (const axis of ['x', 'y', 'z']) state.section[axis].enabled = false;
+  state.section.face.enabled = false;
+  state.section.face.arming = false;
+  state.section.face.point = null;
+  state.section.face.normal = null;
+  state.section.face.label = '';
+  document.getElementById('btn-section-face')?.classList.remove('active');
+  if (canvas.style.cursor === 'crosshair' && !state.measureMode && !printabilityCtrl?.isWallProbeMode()) {
+    canvas.style.cursor = 'default';
+  }
   syncSectionUI();
   updateClippingPlanes();
 }
 
 document.getElementById('btn-section-snap-sel').addEventListener('click', snapSectionToSelected);
+document.getElementById('btn-section-face')?.addEventListener('click', () => {
+  state.section.face.arming = !state.section.face.arming;
+  const btn = document.getElementById('btn-section-face');
+  btn?.classList.toggle('active', state.section.face.arming);
+  if (state.section.face.arming) {
+    if (state.measureMode) setMeasureMode(false);
+    canvas.style.cursor = 'crosshair';
+    showToast('click any planar mesh face to slice');
+  } else {
+    canvas.style.cursor = 'default';
+  }
+});
 document.getElementById('btn-section-reset').addEventListener('click', clearAllSections);
 document.getElementById('btn-section-hud-clear').addEventListener('click', clearAllSections);
 document.getElementById('chk-section-helpers').addEventListener('change', (e) => {
@@ -3063,6 +3763,7 @@ window.addEventListener('drop', async (e) => {
 // ============================================================================
 function isAnyModalOpen() {
   return Boolean(
+    document.querySelector('dialog[open]') ||
     commandPalette?.isOpen() ||
     !helpModal.classList.contains('hidden') ||
     !openModal.classList.contains('hidden')
@@ -3070,6 +3771,7 @@ function isAnyModalOpen() {
 }
 
 window.addEventListener('keydown', (e) => {
+  if (document.querySelector('dialog[open]')) return; // the browser handles its keys
   const active = document.activeElement;
   const tag = active?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || active?.isContentEditable) {
@@ -3082,6 +3784,11 @@ window.addEventListener('keydown', (e) => {
     else if (buildBar.isOpen()) buildBar.close();
     else if (!helpModal.classList.contains('hidden')) closeHelpModal();
     else if (!openModal.classList.contains('hidden')) closeOpenModal();
+    else if (state.section.face.arming) {
+      state.section.face.arming = false;
+      document.getElementById('btn-section-face')?.classList.remove('active');
+      canvas.style.cursor = 'default';
+    }
     else if (state.measureMode) setMeasureMode(false);
     else if (printabilityCtrl?.isWallProbeMode()) printabilityCtrl.setWallProbeMode(false);
     else {
@@ -3222,10 +3929,19 @@ function hitTestTriad(e) {
 
 triadCanvas.addEventListener('pointermove', (e) => {
   const h = hitTestTriad(e);
-  state.triadHover = h ? h.key : null;
+  const next = h ? h.key : null;
+  if (next !== state.triadHover) {
+    state.triadHover = next;
+    requestRender();
+  }
   triadCanvas.style.cursor = h ? 'pointer' : 'default';
 });
-triadCanvas.addEventListener('pointerleave', () => { state.triadHover = null; });
+triadCanvas.addEventListener('pointerleave', () => {
+  if (state.triadHover !== null) {
+    state.triadHover = null;
+    requestRender();
+  }
+});
 triadCanvas.addEventListener('click', (e) => {
   const h = hitTestTriad(e);
   if (h) fitCamera(h.preset, true);
@@ -3245,14 +3961,22 @@ function resizeViewport() {
   orthoCamera.left = -halfH * aspect;
   orthoCamera.right = halfH * aspect;
   orthoCamera.updateProjectionMatrix();
+  requestRender();
 }
 
 const ro = new ResizeObserver(resizeViewport);
 ro.observe(viewportWrap);
 resizeViewport();
 
+const _lastTriadQuat = new THREE.Quaternion(NaN, NaN, NaN, NaN);
+let _lastTriadHover = null;
+let _lastExplodeNonZero = false;
+
 function animate() {
   requestAnimationFrame(animate);
+
+  let needsRender = state.renderDirty;
+  state.renderDirty = false;
 
   // Smooth camera transition easing
   if (state.camAnim) {
@@ -3273,13 +3997,16 @@ function animate() {
     }
     if (raw >= 1) state.camAnim = null;
     controls.updateView();
-  } else {
-    controls.update();
+    needsRender = true;
+  } else if (controls.update()) {
+    needsRender = true;
   }
 
   const now = performance.now();
+  let flashActive = false;
   for (const rec of state.parts.values()) {
     if (rec.flashUntil > 0) {
+      flashActive = true;
       if (rec.flashUntil <= now) {
         rec.flashUntil = 0;
         applyPartVisual(rec);
@@ -3288,12 +4015,31 @@ function animate() {
       }
     }
   }
+  if (flashActive) needsRender = true;
 
-  cords.display((explodeCtrl?.getFactor() ?? 0) > 0);
-  wiring.display((explodeCtrl?.getFactor() ?? 0) > 0);
-  renderer.render(scene, activeCamera);
-  printabilityCtrl?.updateHudPositions(activeCamera, viewportWrap);
-  drawTriad();
+  const explodeNonZero = (explodeCtrl?.getFactor() ?? 0) > 0;
+  if (explodeNonZero !== _lastExplodeNonZero) {
+    _lastExplodeNonZero = explodeNonZero;
+    needsRender = true;
+  }
+
+  const triadChanged =
+    !_lastTriadQuat.equals(activeCamera.quaternion) ||
+    state.triadHover !== _lastTriadHover ||
+    needsRender;
+
+  if (needsRender) {
+    cords.display(explodeNonZero);
+    wiring.display(explodeNonZero);
+    renderer.render(scene, activeCamera);
+    printabilityCtrl?.updateHudPositions(activeCamera, viewportWrap);
+  }
+
+  if (triadChanged) {
+    _lastTriadQuat.copy(activeCamera.quaternion);
+    _lastTriadHover = state.triadHover;
+    drawTriad();
+  }
 }
 animate();
 
@@ -3342,6 +4088,10 @@ const viewerApi = {
       note,
     });
     renderRequestsPanel();
+    persistRequestToServer({
+      text: [note, getActiveSectionSummary() && `Section: ${getActiveSectionSummary()}`].filter(Boolean).join('\n'),
+      parts: rec ? [rec.meta.name] : [],
+    });
     showToast(`added to requests (${state.requests.length} total)`);
   },
   captureView() {
@@ -3487,6 +4237,7 @@ const viewerApi = {
   isModalOpen: () => isAnyModalOpen(),
   isMeasureMode: () => state.measureMode,
   setMeasureMode: (on) => setMeasureMode(on),
+  requestRender: () => requestRender(),
   setCanvasCursor: (cursor) => { canvas.style.cursor = cursor || 'default'; },
   isPartFastener: (rec) => isPartFastener(rec),
   updateSelectionBox: () => updateSelectionBox(),
@@ -3524,6 +4275,34 @@ viewerApi.internals = { THREE, renderer, scene, keyLight, fillLight, rimLight, h
 explodeCtrl = createExplodeController(viewerApi);
 printabilityCtrl = createPrintabilityController(viewerApi);
 partIdentityCtrl = createPartIdentityController(viewerApi);
+measureCtrl = createMeasureController({
+  THREE,
+  scene,
+  getCamera: () => activeCamera,
+  // The viewer's own pick: right for both projections, and blind to hidden and cut-away geometry.
+  pick: (x, y) => {
+    const hit = pickAtClient(x, y);
+    return hit && { mesh: state.parts.get(hit.partId).mesh, point: hit.point, faceNormal: hit.faceNormal };
+  },
+  getPanelEl: () => null,
+  requestRender,
+  onPinToRequest: (summary, partNames) => sendMeasureTextToRequest(summary, partNames),
+});
+robotPanelCtrl = createRobotPanelController({
+  THREE,
+  scene,
+  getModelId: () => state.currentModelId,
+  getParts: () => state.parts,
+  getPanelEl: () => document.getElementById('robot-panel-root'),
+  requestRender,
+  onSelectParts: (names) => viewerApi.locatePartsByName(names),
+  onToast: (msg) => showToast(msg),
+  onCaptureViewport: (tag) => captureAndUploadViewport({ name: tag }),
+  onPose: setRobotPose,
+  onStatus: ({ gates, requests }) => updateRobotTabBadge(gates,
+    requests.filter((r) => r.status === 'queued' || r.status === 'in_progress').length),
+});
+robotPanelCtrl.mount(document.getElementById('robot-panel-root'));
 partStudio = createPartStudio({
   THREE,
   state,
@@ -3545,6 +4324,7 @@ partStudio = createPartStudio({
   setClickPinVisible: (v) => { clickPin.visible = v; },
   getExplode: () => explodeCtrl?.getFactor() ?? 0,
   setExplode: (f) => explodeCtrl?.setFactor(f),
+  onPartView: (on) => robotPanelCtrl.setVisible(!on),
   addSketchRequest(req) {
     state.requests.push({
       uid: crypto.randomUUID ? crypto.randomUUID() : String(Date.now() + Math.random()),
@@ -3552,6 +4332,11 @@ partStudio = createPartStudio({
       ...req,
     });
     renderRequestsPanel();
+    persistRequestToServer({
+      text: req.promptText || req.note || `Sketch "${req.sketchName || 'sketch'}"`,
+      parts: req.partName ? [req.partName] : [],
+      kind: 'sketch',
+    });
     switchRightTab('requests');
   },
 });
@@ -3626,6 +4411,10 @@ commandPalette.registerProvider('groups', () => {
 });
 
 commandPalette.registerProvider('actions', () => [
+  { id: 'act:design', title: 'Design: Cards, Checks and Trials', subtitle: 'Open the design review', category: 'Action', run: () => switchLeftTab('design') },
+  { id: 'act:flat', title: 'Sheet: Flat Pattern', subtitle: 'Flat pattern of the selected part', category: 'Action', run: () => switchRightTab('flat') },
+  { id: 'act:part-maker', title: 'New build123d Part…', subtitle: 'Write a part script and build it', category: 'Action', run: () => partMaker.open() },
+
   // Camera view presets
   { id: 'act:cam:iso', title: 'View: Isometric', subtitle: 'Reset camera to isometric angle', category: 'Action', run: () => fitCamera('iso', true) },
   { id: 'act:cam:front', title: 'View: Front', subtitle: 'Snap camera to front view', category: 'Action', run: () => fitCamera('front', true) },
@@ -3686,7 +4475,9 @@ commandPalette.registerProvider('actions', () => [
   { id: 'act:tab:parts', title: 'Tab: Parts Tree', subtitle: 'Switch left sidebar to Parts', category: 'Action', run: () => switchLeftTab('parts') },
   { id: 'act:tab:bom', title: 'Tab: BOM (Non-printed Parts)', subtitle: 'Switch left sidebar to Bill of Materials', category: 'Action', run: () => switchLeftTab('bom') },
   { id: 'act:tab:verify', title: 'Tab: Verification Inspector', subtitle: 'Switch left sidebar to Verify diagnostics', category: 'Action', run: () => switchLeftTab('verify') },
+  { id: 'act:tab:robot', title: 'Tab: Robotics Panel', subtitle: 'Switch left sidebar to Kinematics / Harness / ECAD / Gates / Queue', category: 'Action', run: () => switchLeftTab('robot') },
   { id: 'act:tab:changes', title: 'Tab: Activity & Git Changes', subtitle: 'Switch left sidebar to Activity', category: 'Action', run: () => switchLeftTab('changes') },
+  { id: 'act:diff-heatmap', title: state.showDiffHeatmap ? 'Heatmap: Clear Deviation Heatmap' : 'Heatmap: Show Signed Mesh Deviation Heatmap', subtitle: 'Color vertices by signed mm deviation vs previous / Git HEAD', category: 'Action', run: () => toggleDiffHeatmap() },
   { id: 'act:tab:inspect', title: 'Tab: Part Inspector', subtitle: 'Switch right sidebar to Inspect', category: 'Action', run: () => switchRightTab('inspect') },
   { id: 'act:tab:requests', title: 'Tab: Change Requests', subtitle: 'Switch right sidebar to AI Change Requests', category: 'Action', run: () => switchRightTab('requests') },
   { id: 'act:open-path', title: 'Open Local CAD Folder or File…', subtitle: 'Open & watch any local mesh folder or STEP file', category: 'Action', run: () => openPathDialog() },
@@ -3739,16 +4530,31 @@ commandPalette.registerProvider('hardware', () => {
   return partIdentityCtrl ? partIdentityCtrl.getPaletteItems() : [];
 });
 
+viewerApi.onSelectionChanged(() => refreshFlat());
+viewerApi.onPartsChanged(() => refreshFlat());
+viewerApi.onModelLoaded(() => refreshFlat());
+const showEarlierWork = mountEarlierWork(document.getElementById('earlier-work'), { showToast });
+viewerApi.onModelLoaded(({ modelId, meta }) => showEarlierWork(meta ? { modelId, label: meta.label } : null));
+
 // Boot!
 syncThemeUI();
 renderRequestsPanel();
 const startup = new URLSearchParams(location.search);
 if (startup.get('tab') === 'bom') document.querySelector('[data-left-tab="bom"]').click();
 else if (startup.get('tab') === 'verify') document.querySelector('[data-left-tab="verify"]')?.click();
+else if (startup.get('tab') === 'design') switchLeftTab('design');
 else if (startup.get('tab') === 'pose') {
   const unsub = viewerApi.onModelLoaded(({ meta }) => {
     unsub();
     if (meta?.kinematics?.type === 'daedalus-r8') switchRightTab('pose');
   });
 }
-loadModelsList(startup.get('model'));
+const firstLoad = loadModelsList(startup.get('model'));
+if (history.state?.otherProject) {
+  const { sketch } = history.state;
+  history.replaceState(null, '');
+  firstLoad.then(() => {
+    showToast(`The server now shows another project, so this page was loaded again. ${sketch ? `Your open sketch "${sketch}" was kept with the earlier project.` : 'What you saved stays with the earlier project.'}`, { label: 'ok', onClick() {} });
+    clearTimeout(toastTimer); // it stays until somebody has read it
+  });
+}

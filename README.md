@@ -36,6 +36,8 @@ Double-click a flat face and draw on it with lines, arcs, circles, slots, constr
 
 Click a part, type a note and copy the prompt. It includes the part name, the source `file:line`, its size and the exact point you clicked.
 
+**+ add** also saves the note, with the names of the selected parts, in `.cad-ide/requests.json` in the project, where an agent can read it.
+
 **Why it's useful:** the agent doesn't have to work out which of several hundred parts you meant, or where its code lives.
 
 ### See exactly what changed
@@ -109,6 +111,18 @@ See overhangs in the part's real print orientation, and click any wall to measur
 The **BOM** tab lists the hardware you still need and keeps track of what you have. **Locate** selects every matching part in the model.
 
 **Why it's useful:** you can see that the arm takes thirty-one 608 bearings, and where each one sits, then export the list as a CSV.
+
+### Design sheet metal with build123d
+
+**New build123d Part** writes a short script with the bend radius and K-factor of the shop, builds it and shows the flat pattern. The **Flat** tab marks holes too close to a bend, flanges too short to hold and other shop findings on the drawing, and gives you the DXF. A part that has only a STEP file can be unfolded too.
+
+**Why it's useful:** you find out that a hole will stretch before the shop does.
+
+### Decide how parts meet, and keep the limits yours
+
+The **Design** tab is for changes an agent makes on its own. A joint card shows both sides of a joint in one real cross-section, with its fits, loads or pin map, next to the values measured on the parts. You approve it. You lock the limits. The agent then tries one change at a time on its own Git branch, the app measures it, and you accept or reject the result.
+
+**Why it's useful:** an agent can't pass by moving a limit, editing an approved joint or reporting its own score. The app takes the limits and approvals from your copy and does the measuring itself.
 
 ---
 
@@ -199,7 +213,7 @@ cad-ide install-service [--root <dir>] [--port 4173]            # Linux systemd 
 | Input | Behavior |
 |---|---|
 | Folder of `.stl`, `.obj`, `.glb`, `.gltf`, `.ply`, `.3mf` | Each file becomes a clickable named part; subfolders become groups automatically. |
-| Standalone `.step` / `.stp` | Auto-tessellated into named parts via OpenCASCADE `DRAWEXE` when installed on `PATH`. |
+| Standalone `.step` / `.stp` | Auto-tessellated into named parts by a Python with `OCP`, else by OpenCASCADE `DRAWEXE`. Both are looked up on `PATH`; `CAD_IDE_PYTHON` can name another Python (an absolute path or a program on `PATH`). |
 | Drag & drop in browser | Drop local `.stl` / `.obj` / `.glb` / `.gltf` / `.ply` / `.3mf` files directly onto the viewport. |
 
 ### Optional `manifest.json`
@@ -247,6 +261,27 @@ Open **Verify** in the left sidebar (or link directly with `/?model=R8%2Fmesh&ta
 - **Live updates**: The server watches `tests/` alongside the model directory and broadcasts a debounced SSE `verify_changed` event whenever verification outputs change or become stale relative to rebuilt STLs.
 - **Staleness**: Any result file whose `mtime` is older than the newest `.stl` in the mesh folder is marked `STALE`. Run `bash R8/build.sh --fast` to refresh home checks, or `bash R8/build.sh` for sweep and strand checks.
 
+### Verification gates (G1–G7)
+
+`POST /api/gates/run`, the MCP tools and the **Gates** tab of the Robot panel give each gate a verdict and say how much it covered, e.g. `3 of 4 joints checked`.
+
+- **Missing data is not a pass.** When something that exists could not be checked, the gate is `SKIPPED` with the reason and the overall exit code is 2, not 0. Examples: a joint without a torque limit, a link with parts and no mass, a part without a readable STL mesh, a cable with no part to measure against, a board hole when no part has bore data. A robot without a support polygon needs `"fixedBase": true` if it is bolted down.
+- **Mistakes in `robot.kinematics.json` fail G3 and G5 by name**: a misspelt field (`originMm` instead of `origin.xyzMm`), a joint, payload or end effector on a link that does not exist, a pose for an unknown joint.
+- **Shown as a warning only**: no BOM, bores of parts without STEP data, parts that belong to no robot link, all joints at the world origin, torques checked at the home pose only.
+
+## Design Review and build123d
+
+- **Files.** Cards are in `design/cards/`, proposed checks in `design/checks.json`, part scripts in `parts/<name>_part.py` with output in `parts/out/`. Approvals, locked limits and the log are in `.cad-ide/design/`. Add `.cad-ide/` and `parts/out/` to `.gitignore`. If you do commit `.cad-ide/design/`, everybody who gets the project can read the log with the name you decide under. **Change…** at the top of the Design tab sets that name; otherwise it is the one Git puts on your commits. Metric names, card fields and the order of work are in the [guide for agents](docs/design-review-for-agents.md), a complete example is in [`docs/examples/design/`](docs/examples/design/checks.json), and the [`interface-first` skill](skills/interface-first/SKILL.md) gives an agent the steps.
+- **What an agent can do over MCP.** Write cards and part scripts, read sections and flat patterns, start and score trials, prepare reviews, submit findings and propose checks. It has no tool to approve, withdraw, lock, repair, accept, reject, install build123d or allow a project's Python.
+- **What that does not stop.** Another program on your computer could call the local server as the page does. Every decision is in the log, so look there if you see an approval you don't remember.
+- **What runs, and when.** Part scripts and builds inside a trial run only when you click, and the button names the script. build123d is installed into its own environment, also on a click. A Python named in `cad-ide.json` (`build123d.python`) is not started until you have seen the command and agreed. Set `CAD_IDE_B123D_PYTHON` or `CAD_IDE_KICAD_CLI` to use your own. One thing an agent can start by itself is the main project's `build.command`, with `trigger_build`.
+  Opening a project does not run the filters, hooks or other programs that its Git settings name. If a trial needs one, it is refused and the setting is named.
+- **Trials** need Git and a clean project. They are worktrees in `<project>-trials/` next to it. The IDE measures a clean copy of the last commit, at the score and again when you accept. Meshes that come from a script count only when the IDE built them after the last change to a file the script could read. After a merge, one button builds what Git does not hold, and the app warns if the result differs from what the trial made.
+- **Before you accept** you see every file whose content differs, with before and after pictures of changed parts. A part counts as unchanged only when its whole surface is proven to be within 0.02 mm of the old one. You tick what matters, the riskiest first: deleted parts, holes, approved joints, overlaps, boards, materials, hole depths, then other shapes. The server refuses the merge if a tick is missing or the list has changed.
+- **Cards against parts.** Hole patterns, screw room and dimensions on a card are compared with the solids, and pin maps with the nets in the KiCad files. A mismatch blocks trials that change those parts.
+- **Settings in `cad-ide.json`.** `design.notInModel` lists names that cards may use although no model has them. `sheet.warningsBlock` turns the shop's warnings into failures. `discovery.skipDirs` adds folders to the ones that are always skipped.
+- **What is not compared.** A STEP or DXF file next to a hand-made mesh is only named. Overlaps are measured within one mesh model at a time, so a trial is refused when a part leaves the model, or the STL format, in which it was compared with others. Copies of the same names in another folder do not stand in for it. A new part in a folder of its own gets a line that says who it was not compared with. Meshes with more than 1,000,000 triangles get no volume or mass.
+
 ## Kinematic Pose Rig (Daedalus R8)
 
 Open **Pose** in the right sidebar (or link directly with `/?model=R8%2Fmesh&tab=pose`). The tab appears automatically for Daedalus R8 assemblies and stays hidden for non-R8 models.
@@ -279,7 +314,13 @@ Click the build status pill next to the **live** indicator in the top bar (or pr
   - `POST /api/build` — JSON `{ mode, parts?, modelId? }`; single-flight (returns `409` if either a runner build or an external build is already in progress).
   - `POST /api/build/cancel` — sends `SIGTERM` to the active runner process group (returns `409` if idle or external).
   - SSE `build_status` events — streamed on `/api/events`, throttled to `≤ 4/s`.
-- **Security**: The build trigger is **loopback-only** (`127.0.0.1`, `localhost`, `::1`) and only enabled when `R8/build.sh` exists inside the workspace root; on non-loopback binds or non-R8 workspaces the trigger is disabled (`403`) while passive log watching remains active. Only three whitelisted modes (`mesh-only`, `parts`, `fast`) are permitted — never `full` and never arbitrary flags. Part names are strictly validated against `/^[A-Za-z0-9_]+$/` (max 30) and verified against the current model's part list, then passed as separate `argv` entries without shell interpolation.
+- **Security**: The build trigger is **loopback-only** (`127.0.0.1`, `localhost`, `::1`) and only enabled when `R8/build.sh` exists inside the workspace root or the workspace's `cad-ide.json` sets `build.command`; otherwise the trigger is disabled (`403`) while passive log watching remains active.
+  - **`build.command` can be any program or shell command, and it runs with your user rights.** Read `cad-ide.json` before you press a rebuild button in a workspace that you did not write, as you would with a Makefile. It only runs after an explicit local request (a rebuild button, or a same-origin JSON `POST /api/build`): opening, scanning or viewing a model never starts it, and requests cannot supply or change the command.
+  - Opening a project does not run programs that lie in it: `git`, Python and `DRAWEXE` are taken from absolute `PATH` entries outside the workspace, and a Python named in `cad-ide.json` runs only after you agree to it.
+  - Requests can only choose one of three modes (`mesh-only`, `parts`, `fast`) — never `full` and never arbitrary flags. Part names are strictly validated against `/^[A-Za-z0-9_]+$/` (max 30) and verified against the current model's part list, so they are safe inside a `{parts}` placeholder; `R8/build.sh` gets them as separate `argv` entries.
+  - **The app sends your models nowhere.** The page does load its two fonts from Google Fonts when it opens, so Google sees your IP address and browser. Without a connection it uses the fonts of your system.
+  - **The browser keeps** part history, saved views, on-hand counts, sketches and recent commands for each project, under a hash of the project's folder. Sketches, views and counts from versions before this one had no project in their key: the app shows what it finds for the open model and copies it into the project only when you press **Use here**. The old entries are never deleted. A tab that is still open when the server on its address starts with another project keeps an open sketch with its own project, loads itself again and says so. What it still tries to save is refused with `409`, because each write of the page names its project in `X-Cad-Ide-Project`. Scripts and the MCP server may leave that header out.
+  - The server only answers requests addressed to an IP address, `localhost`, this computer's name or the `--host` name, so that a web page cannot read your models by DNS rebinding.
 
 ## Printability Inspector
 

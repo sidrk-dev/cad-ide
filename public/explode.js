@@ -225,7 +225,8 @@ export function computeExplodeOffset(rec, ctx) {
 
   if (mode === EXPLODE_MODES.GROUP) {
     const gKey = getGroupKey(rec);
-    const gCenter = ctx?.groupCentroids?.get(gKey) || transformPoint(rec.center, poseMat);
+    // A single group has nothing to move apart from, so its parts move on their own.
+    const gCenter = (ctx?.groupCentroids?.size !== 1 && ctx?.groupCentroids?.get(gKey)) || transformPoint(rec.center, poseMat);
     const scale = factor * 0.9;
     const dWorld = [
       (gCenter[0] - ac[0]) * scale,

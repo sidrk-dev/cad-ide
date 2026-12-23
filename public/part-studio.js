@@ -9,15 +9,17 @@
 // on a scratch copy for the live preview and on the real sketch to commit.
 import {
   ORIGIN_ID, addConstraint, addEntity, addPoint, analyze, applyConstraint, arcAngles, buildFaceIndex, chainOf,
-  chainSignedDistance, circleFrom3, closedLoops, closestOnSegment, constraintErrors, createSketch, curveClosest,
-  curveDist, curveOf, curvePolyline, distToEntity, entityPointIds, entityPolyline, entityStatus, exportSketch, extend,
-  fillet, findPlanarFace, fitOutline, fromPlane, gcPoints, getEntity, getPoint, isRealFace, measure, mergePoints,
-  mirror, niceStep, offsetChain, orientDimension, planeFrame, pointOnSpec, pointStatus, polygon, radiusOf,
-  removeEntities, sketchPolylines, sketchToSvg, slotAround, solve, summarizeSketch, toPlane, trim, useEdge,
+  chainSignedDistance, chamferCorner, circleFrom3, circularPattern, closedLoops, closestOnSegment, constraintErrors, cornerLines,
+  createSketch, curveClosest, curveDist, curveOf, curvePolyline, distToEntity, entityPointIds, entityPolyline,
+  entityStatus, exportSketch, exportSketchDxf, extend, FASTENER_TAGS, fillet, findPlanarFace, fitOutline, fromPlane,
+  gcPoints, getEntity, getPoint, isRealFace, linearPattern, measure, mergePoints, mirror, niceStep, offsetChain,
+  orientDimension, planeFrame, pointOnSpec, pointStatus, polygon, radiusOf, removeEntities, setEntityTag,
+  sketchPolylines, sketchToSvg, slotAround, solve, summarizeSketch, toPlane, trim, useEdge,
   DIMENSION_TYPES,
 } from './sketch-core.js';
+import { projectFetch, projectKey } from './project-store.js';
 
-const STORE_KEY = 'cadide.sketches.v1';
+const STORE_KEY = 'cadide.sketches.v2.';
 const SNAP_PX = 9;
 const HIT_PX = 7;
 const TAU = Math.PI * 2;
@@ -64,6 +66,11 @@ const T = {
   normal: { label: 'Normal', key: 'Shift+K', icon: 'M11 4a7 7 0 1 0 0.01 0', extra: 'M11 11L21 1', dots: [[11, 11]], hint: 'A line and a circle/arc: the line passes through its center' },
   symmetric: { label: 'Symmetric', key: 'Shift+Q', icon: 'M11 3v16', extra: 'M3 11h3M16 11h3', dots: [[5, 11], [17, 11]], hint: 'Two points (or two lines / circles), then the symmetry line' },
   fix: { label: 'Fix', key: 'Shift+J', icon: 'M7 10V7a4 4 0 0 1 8 0v3M5 10h12v9H5z', hint: 'Points or curves to lock in place' },
+  chamfer: { label: 'Chamfer', icon: 'M5 4v13h13M5 11l6 6', extra: 'M5 4h0', hint: 'Select two meeting lines (or click a corner point), then enter distance (or d1, d2)' },
+  cpattern: { label: 'Bolt circle', icon: 'M11 4a7 7 0 1 0 0.01 0', dots: [[11, 4], [18, 11], [11, 18], [4, 11]], hint: 'Select entities, then generate a circular / bolt-circle pattern' },
+  lpattern: { label: 'Linear pattern', dots: [[6, 7], [11, 7], [16, 7], [6, 15], [11, 15], [16, 15]], hint: 'Select entities, then repeat them in a 1D/2D grid' },
+  tag: { label: 'Tag fit', icon: 'M3 11l7-7h8v8l-7 7z', dots: [[14.5, 7.5]], hint: 'Annotate selected holes/entities with fastener or bearing fit tags' },
+  dxf: { label: 'Export DXF', icon: 'M11 3v11M7 10l4 4 4-4M4 18h14', hint: 'Download non-construction geometry as DXF R12 (mm)' },
 };
 
 // Toolbar layout: arrays inside a group are dropdowns (like Onshape's).
@@ -72,10 +79,11 @@ const TOOLBAR = [
   ['construction', 'fillet', 'use', 'trim', 'extend', 'offset', 'mirror'],
   ['dimension'],
   ['coincident', 'concentric', 'parallel', 'tangent', 'horizontal', 'vertical', 'perpendicular', 'equal', 'midpoint', 'normal', 'symmetric', 'fix'],
+  ['chamfer', 'cpattern', 'lpattern', 'tag', 'dxf'],
 ];
-const QUICK = ['line', 'crect', 'circle', 'arc', 'tarc', 'dimension', 'construction', 'trim', 'use', 'offset', 'fillet', 'coincident', 'tangent', 'horizontal', 'vertical', 'equal'];
+const QUICK = ['line', 'crect', 'circle', 'arc', 'tarc', 'dimension', 'construction', 'trim', 'use', 'offset', 'fillet', 'chamfer', 'cpattern', 'coincident', 'tangent', 'horizontal', 'vertical', 'equal'];
 const CONSTRAINT_TOOLS = new Set(TOOLBAR[3]);
-const PICK_TOOLS = new Set([...CONSTRAINT_TOOLS, 'dimension', 'fillet', 'use', 'trim', 'extend', 'offset', 'mirror']);
+const PICK_TOOLS = new Set([...CONSTRAINT_TOOLS, 'dimension', 'fillet', 'chamfer', 'use', 'trim', 'extend', 'offset', 'mirror']);
 // 'shift+a' -> 'tarc', 'l' -> 'line', … (derived from T so the help never drifts)
 const KEYMAP = Object.fromEntries(Object.entries(T)
   .filter(([id, t]) => t.key && !['select', 'undo', 'redo'].includes(id))
@@ -128,6 +136,10 @@ export function createPartStudio(ctx) {
     hoverItem: null, drag: null,
     analysis: null, entStatus: new Map(), ptStatus: new Map(), errors: new Set(), errEnts: new Set(),
     undo: [], redo: [],
+    showNeighbors: false, neighborIds: new Set(), neighborMatBackup: new Map(),
+    neighborSegs: [], neighborEdges: [], neighborPts: [],
+    chamferFirstLine: null,
+    diskDirty: false, autoSaveTimer: 0,
   };
   const faceIndexCache = new WeakMap();
   const groupOf = new Map(); // tool id -> dropdown key
@@ -144,14 +156,17 @@ export function createPartStudio(ctx) {
   const modeBar = add(el('div', 'ps-modebar hidden', `
     <button class="ps-mode" data-mode="assembly" title="Back to the assembly (Tab)">Assembly</button>
     <button class="ps-mode active" data-mode="part" title="Single-part view (Tab)"><span class="ps-part-name"></span></button>
+    <button class="ps-mode ps-neighbors-btn" type="button" title="Show mating neighbor parts as translucent ghosts">Neighbors</button>
     <span class="ps-tabhint">Tab</span>`));
   modeBar.querySelector('[data-mode="assembly"]').addEventListener('click', () => exitPartView());
+  modeBar.querySelector('.ps-neighbors-btn').addEventListener('click', () => toggleNeighbors());
 
   const partPanel = add(el('div', 'ps-panel hidden', `
     <div class="ps-panel-head">
       <span class="ps-panel-title">Part view</span>
       <button class="mini-btn ps-new-sketch" title="Sketch on the selected flat face (Shift+S)">✏ New sketch</button>
     </div>
+    <div class="ps-origin-warn hidden" style="margin:6px 0;padding:5px 7px;border-radius:5px;border:1px solid rgba(180,83,9,0.35);background:rgba(245,158,11,0.12);color:#92400e;font-size:11px;line-height:1.35;"></div>
     <div class="ps-face-info"></div>
     <div class="ps-sketch-list"></div>`));
   partPanel.querySelector('.ps-new-sketch').addEventListener('click', () => startSketch());
@@ -185,33 +200,43 @@ export function createPartStudio(ctx) {
   const quick = add(el('div', 'sk-quick hidden'));
   const keysPanel = add(el('div', 'sk-keys hidden'));
   const tip = add(el('div', 'sk-tip hidden'));
+  const roboDialog = add(el('div', 'sk-robo-dialog hidden'));
+  roboDialog.style.cssText = 'position:absolute;z-index:45;min-width:220px;max-width:280px;padding:10px 12px;border-radius:8px;border:1px solid rgba(148,163,184,0.4);background:var(--surface,rgba(28,28,26,0.96));color:var(--ink,#f5f5f4);box-shadow:0 10px 30px rgba(0,0,0,0.28);font-size:12px;';
   document.addEventListener('pointerdown', (ev) => {
     if (!menu.contains(ev.target) && !ev.target.closest?.('.sk-caret')) menu.classList.add('hidden');
     if (!quick.contains(ev.target)) quick.classList.add('hidden');
+    if (!roboDialog.contains(ev.target) && !ev.target.closest?.('.sk-tool')) roboDialog.classList.add('hidden');
   }, true);
 
   const sideCard = add(el('div', 'sk-card hidden', `
     <div class="sk-card-head"><input class="sk-name" spellcheck="false" aria-label="Sketch name"><span class="sk-undo-wrap"></span></div>
     <div class="sk-dof"></div>
+    <div class="sk-origin-warn hidden" style="margin:4px 0 6px;padding:4px 7px;border-radius:5px;border:1px solid rgba(180,83,9,0.35);background:rgba(245,158,11,0.12);color:#92400e;font-size:10.5px;line-height:1.3;"></div>
     <textarea class="sk-note" rows="3" placeholder="What should the agent do with it? e.g. Cut this pocket 3 mm deep. Add M3 holes at the circles."></textarea>
     <details class="sk-details"><summary class="sk-counts"></summary><div class="sk-summary"></div></details>
     <div class="sk-toggles">
       <label class="sk-check"><input type="checkbox" class="sk-show-constraints"> Constraints <span class="muted">(Shift)</span></label>
       <label class="sk-check"><input type="checkbox" class="sk-grid-snap"> Grid snap</label>
+      <label class="sk-check"><input type="checkbox" class="sk-neighbors"> Neighbors</label>
+      <button type="button" class="mini-btn sk-project-neighbors" title="Project nearby neighbor edges & hole centers onto this sketch">Project</button>
     </div>
     <div class="sk-card-actions">
       <button type="button" class="primary-btn small sk-send">Send to agent</button>
+      <button type="button" class="mini-btn sk-save-disk" title="Save sketch JSON/SVG to .cad-ide/sketches/">Save to disk</button>
       <button type="button" class="mini-btn sk-copy" title="Copy the sketch summary">copy</button>
       <button type="button" class="mini-btn sk-keys-btn" title="Sketch shortcuts (Shift+/)">keys</button>
     </div>`));
   const $ = (sel) => sideCard.querySelector(sel);
   $('.sk-send').addEventListener('click', () => sendToAgent());
+  $('.sk-save-disk').addEventListener('click', () => saveSketchToDisk({ quiet: false }));
+  $('.sk-project-neighbors').addEventListener('click', () => projectNeighborEdges());
   $('.sk-copy').addEventListener('click', () => ctx.copyText(sketchPromptText(st.sketch, st.sketchCtx?.rec, $('.sk-note').value.trim(), null), 'sketch copied'));
   $('.sk-keys-btn').addEventListener('click', () => toggleKeys());
-  $('.sk-name').addEventListener('input', (e) => { if (st.sketch) st.sketch.name = e.target.value; });
-  $('.sk-note').addEventListener('input', (e) => { if (st.sketch) st.sketch.note = e.target.value; });
+  $('.sk-name').addEventListener('input', (e) => { if (st.sketch) { st.sketch.name = e.target.value; st.diskDirty = true; scheduleDiskAutoSave(); } });
+  $('.sk-note').addEventListener('input', (e) => { if (st.sketch) { st.sketch.note = e.target.value; st.diskDirty = true; scheduleDiskAutoSave(); } });
   $('.sk-show-constraints').addEventListener('change', (e) => { st.showConstraints = e.target.checked; markDirty(); });
   $('.sk-grid-snap').addEventListener('change', (e) => { st.gridSnap = e.target.checked; markDirty(); });
+  $('.sk-neighbors').addEventListener('change', (e) => { toggleNeighbors(e.target.checked); });
   for (const id of ['undo', 'redo']) $('.sk-undo-wrap').appendChild(toolButton(id));
 
   const status = add(el('div', 'sk-status hidden'));
@@ -331,14 +356,20 @@ export function createPartStudio(ctx) {
   const modelLabel = () => ctx.state.currentModelMeta?.label || ctx.state.currentModelId || 'model';
   const storeKey = (rec) => `${modelLabel()}::${rec.meta.name}`;
 
-  // Sketches persist per model + part in localStorage.
-  function loadStore() { try { return JSON.parse(localStorage.getItem(STORE_KEY) || '{}'); } catch { return {}; } }
+  // Sketches persist per project, model and part in localStorage.
+  const storeOf = () => projectKey(STORE_KEY, 'sketches');
+  function loadStore() { try { return JSON.parse((storeOf() && localStorage.getItem(storeOf())) || '{}'); } catch { return {}; } }
   function updateStore(rec, fn) {
     const s = loadStore();
     s[storeKey(rec)] = fn(s[storeKey(rec)] || []);
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(s)); } catch (err) { ctx.showToast(`could not save sketch locally: ${err.message}`); }
+    try { if (storeOf()) localStorage.setItem(storeOf(), JSON.stringify(s)); } catch (err) { ctx.showToast(`could not save sketch locally: ${err.message}`); }
   }
   const partSketches = (rec) => loadStore()[storeKey(rec)] || [];
+  window.addEventListener('storage', (event) => {
+    if ((event.key !== storeOf() && event.key !== null) || !isPartView() || isSketching()) return;
+    renderPartPanel();
+    rebuildSketch3d();
+  });
   const putPartSketch = (rec, doc) => updateStore(rec, (list) => [...list.filter(x => x.id !== doc.id), doc]);
   const deletePartSketch = (rec, id) => updateStore(rec, (list) => list.filter(x => x.id !== id));
 
@@ -358,6 +389,221 @@ export function createPartStudio(ctx) {
     enterPartView(id);
   }
 
+  function originOffsetMm(rec) {
+    if (!rec?.bbox) return 0;
+    const origin = new THREE.Vector3(0, 0, 0);
+    const boxDist = rec.bbox.distanceToPoint(origin);
+    const posDist = rec.mesh?.position ? rec.mesh.position.length() : 0;
+    return Math.max(boxDist, posDist);
+  }
+
+  function updateOriginWarning(rec) {
+    const off = rec ? originOffsetMm(rec) : 0;
+    const warn = off > 50
+      ? `⚠ Mesh origin is offset ${off.toFixed(0)} mm from (0,0,0) — verify placed-world STL vs. script local origin.`
+      : '';
+    for (const node of [partPanel.querySelector('.ps-origin-warn'), $('.sk-origin-warn')]) {
+      if (!node) continue;
+      node.textContent = warn;
+      node.classList.toggle('hidden', !warn);
+      if (ctx.state.theme === 'dark') {
+        node.style.color = '#fbbf24';
+        node.style.background = 'rgba(245,158,11,0.14)';
+      } else {
+        node.style.color = '#92400e';
+        node.style.background = 'rgba(245,158,11,0.12)';
+      }
+    }
+  }
+
+  function restoreNeighborVisuals() {
+    for (const [id, bak] of st.neighborMatBackup.entries()) {
+      const r = ctx.state.parts.get(id);
+      if (!r) continue;
+      if (r.material) {
+        r.material.transparent = bak.transparent;
+        r.material.opacity = bak.opacity;
+        r.material.depthWrite = bak.depthWrite;
+        r.material.needsUpdate = true;
+      }
+      r.visible = bak.visible;
+    }
+    st.neighborMatBackup.clear();
+    st.neighborIds.clear();
+    st.neighborSegs = [];
+    st.neighborEdges = [];
+    st.neighborPts = [];
+  }
+
+  function applyNeighborVisuals() {
+    const active = partRec();
+    if (!active || !isPartView()) return;
+    if (!st.showNeighbors) {
+      restoreNeighborVisuals();
+      for (const r of ctx.state.parts.values()) r.visible = r.id === active.id;
+      ctx.applyAllVisuals();
+      syncNeighborUi();
+      return;
+    }
+    const activeBox = partWorldBox(active);
+    const radius = Math.max(activeBox.getBoundingSphere(new THREE.Sphere()).radius, 20);
+    const margin = Math.max(120, radius * 2);
+    const searchBox = activeBox.clone().expandByScalar(margin);
+    const nearby = [];
+    const fallback = [];
+    for (const r of ctx.state.parts.values()) {
+      if (r.id === active.id) continue;
+      const wasVis = st.snapshot?.vis.has(r.id) ? st.snapshot.vis.get(r.id) : true;
+      if (!wasVis) continue;
+      fallback.push(r);
+      try {
+        if (partWorldBox(r).intersectsBox(searchBox)) nearby.push(r);
+      } catch { /* ignore uninitialized bounds */ }
+    }
+    const chosen = nearby.length ? nearby : fallback;
+    const chosenSet = new Set(chosen.map(r => r.id));
+    for (const r of ctx.state.parts.values()) {
+      r.visible = r.id === active.id || chosenSet.has(r.id);
+    }
+    ctx.applyAllVisuals();
+    for (const r of chosen) {
+      if (!st.neighborMatBackup.has(r.id)) {
+        st.neighborMatBackup.set(r.id, {
+          transparent: r.material?.transparent ?? false,
+          opacity: r.material?.opacity ?? 1,
+          depthWrite: r.material?.depthWrite ?? true,
+          visible: st.snapshot?.vis.has(r.id) ? st.snapshot.vis.get(r.id) : true,
+        });
+      }
+      st.neighborIds.add(r.id);
+      if (r.material) {
+        r.material.transparent = true;
+        r.material.opacity = 0.22;
+        r.material.depthWrite = false;
+        r.material.needsUpdate = true;
+      }
+      r.mesh.visible = true;
+    }
+    if (isSketching()) computeNeighborRefs();
+    syncNeighborUi();
+    markDirty();
+  }
+
+  function syncNeighborUi() {
+    const btn = modeBar.querySelector('.ps-neighbors-btn');
+    if (btn) btn.classList.toggle('active', st.showNeighbors);
+    const chk = $('.sk-neighbors');
+    if (chk) chk.checked = st.showNeighbors;
+    const proj = $('.sk-project-neighbors');
+    if (proj) proj.disabled = !isSketching() || !st.showNeighbors;
+  }
+
+  function toggleNeighbors(force) {
+    if (!isPartView()) return;
+    st.showNeighbors = typeof force === 'boolean' ? force : !st.showNeighbors;
+    applyNeighborVisuals();
+    ctx.renderNow?.();
+    if (st.showNeighbors) ctx.showToast(`neighbors shown (${st.neighborIds.size} ghosted)`);
+  }
+
+  function computeNeighborRefs() {
+    st.neighborSegs = [];
+    st.neighborEdges = [];
+    st.neighborPts = [];
+    if (!isSketching() || !st.showNeighbors || !st.neighborIds.size) return;
+    const { rec: active, frame } = st.sketchCtx;
+    active.mesh.updateMatrixWorld(true);
+    const invActive = active.mesh.matrixWorld.clone().invert();
+    const planeTol = 2.5;
+    const maxSegs = 2500;
+    const segs = [];
+    const seen = new Set();
+    const qk = (p) => `${Math.round(p[0] * 100)},${Math.round(p[1] * 100)}`;
+    const ek = (a, b) => {
+      const ka = qk(a), kb = qk(b);
+      return ka < kb ? `${ka}|${kb}` : `${kb}|${ka}`;
+    };
+    const vA = new THREE.Vector3(), vB = new THREE.Vector3(), vC = new THREE.Vector3();
+    for (const nid of st.neighborIds) {
+      if (segs.length >= maxSegs) break;
+      const nrec = ctx.state.parts.get(nid);
+      const geom = nrec?.mesh?.geometry;
+      const posAttr = geom?.attributes?.position;
+      if (!posAttr) continue;
+      nrec.mesh.updateMatrixWorld(true);
+      const xform = invActive.clone().multiply(nrec.mesh.matrixWorld);
+      const arr = posAttr.array;
+      const idx = geom.index ? geom.index.array : null;
+      const triCount = idx ? idx.length / 3 : arr.length / 9;
+      const planeDist = (v) => (v.x - frame.origin[0]) * frame.normal[0] + (v.y - frame.origin[1]) * frame.normal[1] + (v.z - frame.origin[2]) * frame.normal[2];
+      const readV = (ti, k, out) => {
+        const vi = idx ? idx[ti * 3 + k] : ti * 3 + k;
+        return out.set(arr[vi * 3], arr[vi * 3 + 1], arr[vi * 3 + 2]).applyMatrix4(xform);
+      };
+      for (let t = 0; t < triCount && segs.length < maxSegs; t++) {
+        readV(t, 0, vA); readV(t, 1, vB); readV(t, 2, vC);
+        const dA = Math.abs(planeDist(vA)), dB = Math.abs(planeDist(vB)), dC = Math.abs(planeDist(vC));
+        const pairs = [];
+        if (dA <= planeTol && dB <= planeTol) pairs.push([vA, vB]);
+        if (dB <= planeTol && dC <= planeTol) pairs.push([vB, vC]);
+        if (dC <= planeTol && dA <= planeTol) pairs.push([vC, vA]);
+        for (const [p1, p2] of pairs) {
+          const a2 = toPlane(frame, [p1.x, p1.y, p1.z]).map(r4);
+          const b2 = toPlane(frame, [p2.x, p2.y, p2.z]).map(r4);
+          if (Math.hypot(b2[0] - a2[0], b2[1] - a2[1]) < 0.05) continue;
+          const k = ek(a2, b2);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          segs.push([a2, b2]);
+          if (segs.length >= maxSegs) break;
+        }
+      }
+    }
+    st.neighborSegs = segs;
+    try { st.neighborEdges = fitOutline(segs); } catch { st.neighborEdges = segs.map(([a, b]) => ({ kind: 'seg', a, b })); }
+    const centers = [];
+    for (const cv of st.neighborEdges) {
+      if (cv.kind !== 'seg' && !centers.some(c => Math.hypot(c[0] - cv.c[0], c[1] - cv.c[1]) < 0.05)) centers.push(cv.c);
+    }
+    st.neighborPts = centers;
+  }
+
+  function projectNeighborEdges() {
+    if (!isSketching()) return;
+    if (!st.showNeighbors) toggleNeighbors(true);
+    computeNeighborRefs();
+    const edges = st.neighborEdges;
+    if (!edges.length) {
+      ctx.showToast('no neighbor edges within 2.5 mm of the sketch plane');
+      return;
+    }
+    const sk = st.sketch;
+    let added = 0;
+    transact(() => {
+      for (const edge of edges) {
+        if (edge.kind === 'circ' && edge.a1 == null) {
+          const dup = sk.entities.some(e => e.use && e.type === 'circle'
+            && Math.abs(e.r - edge.r) < 0.05
+            && Math.hypot(P(e.c).x - edge.c[0], P(e.c).y - edge.c[1]) < 0.05);
+          if (dup) continue;
+        } else if (edge.kind === 'seg') {
+          const dup = sk.entities.some(e => e.use && e.type === 'line'
+            && ((Math.hypot(P(e.p1).x - edge.a[0], P(e.p1).y - edge.a[1]) < 0.05 && Math.hypot(P(e.p2).x - edge.b[0], P(e.p2).y - edge.b[1]) < 0.05)
+              || (Math.hypot(P(e.p1).x - edge.b[0], P(e.p1).y - edge.b[1]) < 0.05 && Math.hypot(P(e.p2).x - edge.a[0], P(e.p2).y - edge.a[1]) < 0.05)));
+          if (dup) continue;
+        }
+        useEdge(sk, edge);
+        added++;
+      }
+      for (const c of st.neighborPts) {
+        const dupPt = sk.points.some(p => Math.hypot(p.x - c[0], p.y - c[1]) < 0.05);
+        if (!dupPt) addEntity(sk, { type: 'point', p: addPoint(sk, c[0], c[1], { ref: true }).id, use: true, tag: 'neighbor center' });
+      }
+    });
+    refreshUi();
+    ctx.showToast(added ? `projected ${added} neighbor edge${added === 1 ? '' : 's'} onto sketch` : 'neighbor edges already projected');
+  }
+
   function enterPartView(id) {
     const rec = ctx.state.parts.get(id);
     if (!rec) return;
@@ -368,9 +614,12 @@ export function createPartStudio(ctx) {
       halfH: ctx.getOrthoHalfH(), explode: ctx.getExplode?.() ?? 0,
     };
     st.partId = id;
-    for (const r of ctx.state.parts.values()) r.visible = r.id === id;
     ctx.setExplode?.(0);
-    ctx.applyAllVisuals();
+    if (st.showNeighbors) applyNeighborVisuals();
+    else {
+      for (const r of ctx.state.parts.values()) r.visible = r.id === id;
+      ctx.applyAllVisuals();
+    }
     ctx.renderPartsTree();
     ctx.selectPart(id, { additive: false });
     fitPart(rec, true);
@@ -378,7 +627,10 @@ export function createPartStudio(ctx) {
     modeBar.classList.remove('hidden');
     partPanel.classList.remove('hidden');
     document.body.classList.add('part-view');
+    ctx.onPartView?.(true);
     st.selFace = null;
+    updateOriginWarning(rec);
+    syncNeighborUi();
     renderPartPanel();
     rebuildSketch3d();
   }
@@ -388,6 +640,7 @@ export function createPartStudio(ctx) {
     if (isSketching()) finishSketch(true);
     clearFaceHighlights();
     disposeSketch3d();
+    restoreNeighborVisuals();
     const snap = st.snapshot;
     st.partId = null;
     st.snapshot = null;
@@ -402,6 +655,7 @@ export function createPartStudio(ctx) {
     modeBar.classList.add('hidden');
     partPanel.classList.add('hidden');
     document.body.classList.remove('part-view');
+    ctx.onPartView?.(false);
   }
 
   function partWorldBox(rec) {
@@ -624,6 +878,10 @@ export function createPartStudio(ctx) {
     $('.sk-note').value = sk.note || '';
     $('.sk-show-constraints').checked = st.showConstraints;
     document.body.classList.add('sketching');
+    st.diskDirty = false;
+    updateOriginWarning(rec);
+    if (st.showNeighbors) computeNeighborRefs();
+    syncNeighborUi();
     refreshUi();
   }
 
@@ -632,7 +890,8 @@ export function createPartStudio(ctx) {
   function resetToolState() {
     if (st.dimBase && st.sketch) st.sketch = JSON.parse(st.dimBase);
     st.dimBase = null;
-    Object.assign(st, { draft: null, preview: null, picks: [], dimPlace: null, offset: null, mirrorAxis: null, fillet: null, lastCreated: null, woken: [] });
+    roboDialog.classList.add('hidden');
+    Object.assign(st, { draft: null, preview: null, picks: [], dimPlace: null, offset: null, mirrorAxis: null, fillet: null, chamferFirstLine: null, lastCreated: null, woken: [] });
   }
 
   // Look straight at the sketch; pressing N again views it from the other side.
@@ -662,25 +921,32 @@ export function createPartStudio(ctx) {
     return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : { minX: -20, minY: -20, maxX: 20, maxY: 20 };
   }
 
-  function finishSketch(keep) {
-    if (!isSketching()) return;
+  /** `disk` false keeps the sketch in the browser only. Returns the name of a sketch that was kept. */
+  function finishSketch(keep, { disk = true } = {}) {
+    if (!isSketching()) return null;
     if (st.dimBase) { st.sketch = JSON.parse(st.dimBase); st.dimBase = null; }
+    clearTimeout(st.autoSaveTimer); st.autoSaveTimer = 0;
     const { rec, prevProjection, prevButtons } = st.sketchCtx;
     const sk = st.sketch;
     if (keep) {
       sk.name = $('.sk-name').value.trim() || sk.name;
       sk.note = $('.sk-note').value;
       sk.updatedAt = new Date().toISOString();
-      if (sk.entities.length) putPartSketch(rec, sk);
+      if (sk.entities.length) {
+        putPartSketch(rec, sk);
+        if (disk && st.diskDirty) saveSketchToDisk({ quiet: true, sketch: sk, rec, refSegs: st.sketchCtx.refSegs });
+      }
     }
     st.sketch = null;
     st.sketchCtx = null;
     st.drag = null;
+    st.diskDirty = false;
+    cancelDrawRaf();
     resetToolState();
     st.selection.clear();
     closeValueBox();
     hideTip();
-    for (const n of [menu, quick, keysPanel, toolbar, sideCard, status]) n.classList.add('hidden');
+    for (const n of [menu, quick, keysPanel, roboDialog, toolbar, sideCard, status]) n.classList.add('hidden');
     controls.mouseButtons = prevButtons;
     if (ctx.state.projection !== prevProjection) ctx.setProjection(prevProjection);
     document.body.classList.remove('sketching');
@@ -689,9 +955,11 @@ export function createPartStudio(ctx) {
     if (isPartView()) {
       partPanel.classList.remove('hidden');
       if (st.selFace) setSelFace(st.selFace);
+      syncNeighborUi();
       renderPartPanel();
       rebuildSketch3d();
     }
+    return keep && sk.entities.length ? sk.name : null;
   }
 
   // ---------------------------------------------------------------------------
@@ -883,6 +1151,8 @@ export function createPartStudio(ctx) {
     st.undo.push(before);
     if (st.undo.length > 200) st.undo.shift();
     st.redo = [];
+    st.diskDirty = true;
+    scheduleDiskAutoSave();
     return r ?? true;
   }
 
@@ -895,6 +1165,10 @@ export function createPartStudio(ctx) {
     quick.classList.add('hidden');
     if (id === 'undo') return undo();
     if (id === 'redo') return redo();
+    if (id === 'dxf') { downloadDxf(); return; }
+    if (id === 'cpattern') { openCircularPatternDialog(); return; }
+    if (id === 'lpattern') { openLinearPatternDialog(); return; }
+    if (id === 'tag') { openTagDialog(); return; }
     // Pre-selection: Onshape applies the constraint / operation right away.
     const act = st.selection.size ? selectionAction(id, selectionPicks()) : null;
     if (act) { act(); refreshUi(); return; }
@@ -975,6 +1249,17 @@ export function createPartStudio(ctx) {
       case 'fillet': {
         const corners = picks.filter(isPt).map(pointIdOf);
         return corners.length ? () => askFillet(corners) : null;
+      }
+      case 'chamfer': {
+        const lines = ents.filter(isLn).map(p => p.id);
+        if (lines.length === 2) return () => askChamfer(lines[0], lines[1]);
+        const corner = picks.find(isPt);
+        if (corner) {
+          const cid = pointIdOf(corner);
+          const meeting = cornerLines(st.sketch, cid);
+          if (meeting.length === 2) return () => askChamfer(meeting[0].id, meeting[1].id);
+        }
+        return null;
       }
       case 'offset': {
         const first = ents.find(p => !isPt(p));
@@ -1530,6 +1815,164 @@ export function createPartStudio(ctx) {
     st.selection.clear();
   }
 
+  function askChamfer(lineIdA, lineIdB) {
+    showValueBox(lastPointer.x, lastPointer.y, fmt(Math.max(1, defaultSize() / 2)), 'chamfer d (or d1,d2)', (txt) => {
+      const parts = String(txt).split(/[,\s]+/).filter(Boolean).map(parseExpr);
+      const dA = parts[0], dB = parts.length > 1 ? parts[1] : dA;
+      if (!(dA > 0) || !(dB > 0)) { ctx.showToast('enter a positive chamfer distance (e.g. 2 or 2,3)'); return; }
+      transact(() => {
+        const seg = chamferCorner(st.sketch, lineIdA, lineIdB, dA, dB);
+        if (!seg) return { ok: false, reason: 'chamfer: lines must meet at a corner and distance must fit' };
+        return solve(st.sketch).ok || { ok: false, reason: 'chamfer: could not solve' };
+      });
+      st.selection.clear();
+      st.chamferFirstLine = null;
+      refreshUi();
+    });
+  }
+
+  function positionRoboDialog() {
+    const tb = toolbar.getBoundingClientRect(), w = viewportWrap.getBoundingClientRect();
+    roboDialog.style.left = `${Math.max(12, Math.min(lastPointer.x || (tb.left - w.left + 80), w.width - 290))}px`;
+    roboDialog.style.top = `${Math.max(tb.bottom - w.top + 8, 56)}px`;
+    roboDialog.classList.remove('hidden');
+  }
+
+  function openCircularPatternDialog() {
+    const selEnts = selectedEntities();
+    if (!selEnts.length) { ctx.showToast('select circles, points, or lines to pattern first'); return; }
+    const selPt = [...st.selection].find(s => s.startsWith('pt:'));
+    const center = selPt && P(selPt.slice(3)) ? P(selPt.slice(3)) : { x: 0, y: 0 };
+    const ids = selEnts.map(e => e.id);
+    roboDialog.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <b>Bolt circle / circular pattern</b>
+        <button type="button" class="chrome-icon-btn small" data-close>×</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
+        <label>Count <input type="number" min="2" max="120" value="6" data-f="count" style="width:100%;margin-top:2px;"></label>
+        <label>Angle (°) <input type="number" min="1" max="360" value="360" data-f="angle" style="width:100%;margin-top:2px;"></label>
+        <label>Center X <input type="number" step="0.5" value="${fmt(center.x)}" data-f="cx" style="width:100%;margin-top:2px;"></label>
+        <label>Center Y <input type="number" step="0.5" value="${fmt(center.y)}" data-f="cy" style="width:100%;margin-top:2px;"></label>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:11px;">
+        <input type="checkbox" checked data-f="bc"> Add construction bolt circle
+      </label>
+      <button type="button" class="primary-btn small" data-apply style="width:100%;">Create pattern (${ids.length} selected)</button>`;
+    roboDialog.querySelector('[data-close]').addEventListener('click', () => roboDialog.classList.add('hidden'));
+    roboDialog.querySelector('[data-apply]').addEventListener('click', () => {
+      const count = Number(roboDialog.querySelector('[data-f="count"]').value);
+      const totalAngleDeg = Number(roboDialog.querySelector('[data-f="angle"]').value) || 360;
+      const centerX = Number(roboDialog.querySelector('[data-f="cx"]').value) || 0;
+      const centerY = Number(roboDialog.querySelector('[data-f="cy"]').value) || 0;
+      const addConstructionCircle = roboDialog.querySelector('[data-f="bc"]').checked;
+      roboDialog.classList.add('hidden');
+      let made = 0;
+      transact(() => {
+        const out = circularPattern(st.sketch, ids, { centerX, centerY, count, totalAngleDeg, addConstructionCircle });
+        made = out.length;
+        return made > 0 || { ok: false, reason: 'circular pattern created nothing' };
+      });
+      refreshUi();
+      if (made) ctx.showToast(`bolt circle: added ${made} instance${made === 1 ? '' : 's'}`);
+    });
+    positionRoboDialog();
+  }
+
+  function openLinearPatternDialog() {
+    const selEnts = selectedEntities();
+    if (!selEnts.length) { ctx.showToast('select entities to pattern first'); return; }
+    const ids = selEnts.map(e => e.id);
+    roboDialog.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <b>Linear pattern</b>
+        <button type="button" class="chrome-icon-btn small" data-close>×</button>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:8px;">
+        <label>Count X <input type="number" min="1" max="50" value="3" data-f="nx" style="width:100%;margin-top:2px;"></label>
+        <label>Count Y <input type="number" min="1" max="50" value="2" data-f="ny" style="width:100%;margin-top:2px;"></label>
+        <label>Spacing X <input type="number" step="0.5" value="20" data-f="sx" style="width:100%;margin-top:2px;"></label>
+        <label>Spacing Y <input type="number" step="0.5" value="20" data-f="sy" style="width:100%;margin-top:2px;"></label>
+        <label style="grid-column:1 / span 2;">Angle (°) <input type="number" step="1" value="0" data-f="ang" style="width:100%;margin-top:2px;"></label>
+      </div>
+      <button type="button" class="primary-btn small" data-apply style="width:100%;">Create grid (${ids.length} selected)</button>`;
+    roboDialog.querySelector('[data-close]').addEventListener('click', () => roboDialog.classList.add('hidden'));
+    roboDialog.querySelector('[data-apply]').addEventListener('click', () => {
+      const countX = Number(roboDialog.querySelector('[data-f="nx"]').value) || 1;
+      const countY = Number(roboDialog.querySelector('[data-f="ny"]').value) || 1;
+      const spacingX = Number(roboDialog.querySelector('[data-f="sx"]').value) || 0;
+      const spacingY = Number(roboDialog.querySelector('[data-f="sy"]').value) || 0;
+      const angleDeg = Number(roboDialog.querySelector('[data-f="ang"]').value) || 0;
+      roboDialog.classList.add('hidden');
+      let made = 0;
+      transact(() => {
+        const out = linearPattern(st.sketch, ids, { countX, countY, spacingX, spacingY, angleDeg });
+        made = out.length;
+        return made > 0 || { ok: false, reason: 'linear pattern created nothing' };
+      });
+      refreshUi();
+      if (made) ctx.showToast(`linear pattern: added ${made} instance${made === 1 ? '' : 's'}`);
+    });
+    positionRoboDialog();
+  }
+
+  function openTagDialog() {
+    const selEnts = selectedEntities();
+    if (!selEnts.length) { ctx.showToast('select a circle or entity to tag first'); return; }
+    const current = selEnts[0].tag || '';
+    const opts = FASTENER_TAGS.map(t => `<option value="${t}"${t === current ? ' selected' : ''}>${t}</option>`).join('');
+    roboDialog.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <b>Tag circle / fit (${selEnts.length})</b>
+        <button type="button" class="chrome-icon-btn small" data-close>×</button>
+      </div>
+      <select data-f="preset" style="width:100%;margin-bottom:6px;">
+        <option value="">(choose preset…)</option>
+        ${opts}
+        <option value="__custom__">Custom…</option>
+        <option value="__clear__">Clear tag</option>
+      </select>
+      <input type="text" data-f="custom" placeholder="Custom tag (e.g. Ø10 H7 press)" value="${current.replace(/"/g, '&quot;')}" style="width:100%;margin-bottom:8px;">
+      <button type="button" class="primary-btn small" data-apply style="width:100%;">Apply tag</button>`;
+    const sel = roboDialog.querySelector('[data-f="preset"]');
+    const inp = roboDialog.querySelector('[data-f="custom"]');
+    sel.addEventListener('change', () => {
+      if (sel.value === '__clear__') inp.value = '';
+      else if (sel.value !== '__custom__' && sel.value) inp.value = sel.value;
+      else if (sel.value === '__custom__') inp.focus();
+    });
+    roboDialog.querySelector('[data-close]').addEventListener('click', () => roboDialog.classList.add('hidden'));
+    roboDialog.querySelector('[data-apply]').addEventListener('click', () => {
+      const val = inp.value.trim();
+      roboDialog.classList.add('hidden');
+      transact(() => {
+        for (const e of selEnts) setEntityTag(st.sketch, e.id, val || null);
+      });
+      refreshUi();
+      ctx.showToast(val ? `tagged ${selEnts.length} entit${selEnts.length === 1 ? 'y' : 'ies'}: ${val}` : 'tag cleared');
+    });
+    positionRoboDialog();
+  }
+
+  function downloadDxf() {
+    if (!isSketching()) return;
+    const sk = st.sketch;
+    const exportable = sk.entities.filter(e => !e.construction && ['line', 'circle', 'arc', 'spline'].includes(e.type)).length;
+    if (!exportable) { ctx.showToast('no non-construction geometry to export'); return; }
+    const dxf = exportSketchDxf(sk);
+    const blob = new Blob([dxf], { type: 'application/dxf' });
+    const url = URL.createObjectURL(blob);
+    const slug = (sk.name || 'sketch').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'sketch';
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${slug}.dxf`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    ctx.showToast(`exported ${slug}.dxf (${exportable} entit${exportable === 1 ? 'y' : 'ies'})`);
+  }
+
   function onModifyClick(h, q) {
     const sk = st.sketch;
     const ent = h?.kind === 'entity' ? E(h.id) : null;
@@ -1538,6 +1981,27 @@ export function createPartStudio(ctx) {
         let pid = h?.kind === 'point' ? h.id : null;
         if (!pid && ent?.type === 'line') pid = Math.hypot(q[0] - P(ent.p1).x, q[1] - P(ent.p1).y) < Math.hypot(q[0] - P(ent.p2).x, q[1] - P(ent.p2).y) ? ent.p1 : ent.p2;
         if (pid) { if (st.fillet) doFillet(pid); else askFillet([pid]); }
+        return;
+      }
+      case 'chamfer': {
+        if (h?.kind === 'point') {
+          const meeting = cornerLines(sk, h.id);
+          if (meeting.length === 2) { askChamfer(meeting[0].id, meeting[1].id); return; }
+          ctx.showToast('chamfer: pick a corner shared by exactly two lines');
+          return;
+        }
+        if (ent?.type === 'line') {
+          if (!st.chamferFirstLine || st.chamferFirstLine === ent.id) {
+            st.chamferFirstLine = ent.id;
+            st.selection.clear();
+            st.selection.add(ent.id);
+            ctx.showToast('chamfer: now click the second meeting line');
+          } else {
+            const first = st.chamferFirstLine;
+            st.chamferFirstLine = null;
+            askChamfer(first, ent.id);
+          }
+        }
         return;
       }
       case 'trim':
@@ -2038,9 +2502,17 @@ export function createPartStudio(ctx) {
   // ---------------------------------------------------------------------------
   let dimLabels = [];
   let iconRects = [];
-  let dirty = true, lastSig = '';
-  function markDirty() { dirty = true; }
+  let dirty = true, lastSig = '', rafId = 0;
+  function scheduleDraw() {
+    if (!rafId && isSketching()) rafId = requestAnimationFrame(draw);
+  }
+  function cancelDrawRaf() {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+  }
+  function markDirty() { dirty = true; scheduleDraw(); }
   for (const type of ['pointermove', 'pointerdown', 'pointerup', 'wheel']) viewportWrap.addEventListener(type, markDirty, true);
+  controls.addEventListener?.('change', markDirty);
+  window.addEventListener('resize', markDirty);
 
   function palette() {
     // Onshape: blue = under defined, black = fully defined, red = over defined.
@@ -2063,7 +2535,7 @@ export function createPartStudio(ctx) {
   }
 
   function draw() {
-    requestAnimationFrame(draw);
+    cancelDrawRaf();
     if (!isSketching()) return;
     const { rec } = st.sketchCtx;
     rec.mesh.updateMatrixWorld(true);
@@ -2097,6 +2569,21 @@ export function createPartStudio(ctx) {
     } catch { /* degenerate loop */ }
 
     // Face outline (reference edges); hovered / selected edges highlighted.
+    if (st.showNeighbors && st.neighborSegs.length) {
+      g.save();
+      g.lineWidth = 1;
+      g.strokeStyle = C.dark ? 'rgba(45,212,191,0.42)' : 'rgba(13,105,96,0.38)';
+      g.setLineDash([4, 4]);
+      g.beginPath();
+      for (const [a, b] of st.neighborSegs) { g.moveTo(...S(...a)); g.lineTo(...S(...b)); }
+      g.stroke();
+      g.setLineDash([]);
+      for (const cp of st.neighborPts) {
+        const sc = S(...cp);
+        g.beginPath(); g.moveTo(sc[0] - 4, sc[1]); g.lineTo(sc[0] + 4, sc[1]); g.moveTo(sc[0], sc[1] - 4); g.lineTo(sc[0], sc[1] + 4); g.stroke();
+      }
+      g.restore();
+    }
     g.lineWidth = 1.2; g.strokeStyle = C.ref;
     g.beginPath();
     for (const [a, b] of st.sketchCtx.refSegs) { g.moveTo(...S(...a)); g.lineTo(...S(...b)); }
@@ -2184,6 +2671,25 @@ export function createPartStudio(ctx) {
     }
 
     for (const e of sk.entities) if (e.type === 'text') drawNote(g, e, C, hot);
+    // Fastener / bearing fit tag badges
+    for (const e of sk.entities) {
+      if (!e.tag || e.type === 'text') continue;
+      let at = null;
+      if (e.type === 'circle') { const c = P(e.c); if (c) at = [c.x + e.r * Math.SQRT1_2, c.y - e.r * Math.SQRT1_2]; }
+      else if (e.type === 'point') { const p = P(e.p); if (p) at = [p.x, p.y]; }
+      else if (e.type === 'line') { const a = P(e.p1), b = P(e.p2); if (a && b) at = [(a.x + b.x) / 2, (a.y + b.y) / 2]; }
+      else if (e.type === 'arc') { const c = P(e.c); if (c) at = [c.x, c.y]; }
+      if (at) {
+        const s = S(...at);
+        pill(g, s[0] + 18, s[1] + 14, e.tag, {
+          bg: C.dark ? 'rgba(13,105,96,0.88)' : 'rgba(13,105,96,0.9)',
+          fg: '#fff',
+          font: `600 9.5px ${MONO}`,
+          h: 14,
+          pad: 6,
+        });
+      }
+    }
 
     // Points (origin last, on top)
     for (const p of sk.points) {
@@ -2201,7 +2707,6 @@ export function createPartStudio(ctx) {
     const top = toolbar.offsetTop + toolbar.offsetHeight + 10;
     if (sideCard._top !== top) { sideCard.style.top = `${top}px`; sideCard._top = top; }
   }
-  requestAnimationFrame(draw);
 
   function stroke(g, S, pts, color, width) {
     g.strokeStyle = color; g.lineWidth = width;
@@ -2474,6 +2979,61 @@ export function createPartStudio(ctx) {
     return out.toDataURL('image/png');
   }
 
+  function scheduleDiskAutoSave() {
+    clearTimeout(st.autoSaveTimer);
+    if (!isSketching() || !st.sketch?.entities?.length) return;
+    st.autoSaveTimer = setTimeout(() => {
+      st.autoSaveTimer = 0;
+      if (isSketching() && st.diskDirty && st.sketch?.entities?.length) {
+        saveSketchToDisk({ quiet: true });
+      }
+    }, 15000);
+  }
+
+  async function saveSketchToDisk({ quiet = false, sketch = null, rec = null, refSegs = null } = {}) {
+    const sk = sketch || st.sketch;
+    const targetRec = rec || st.sketchCtx?.rec;
+    if (!sk || !targetRec) return null;
+    if (!sk.entities.length) {
+      if (!quiet) ctx.showToast('draw something first');
+      return null;
+    }
+    if (!sketch) {
+      sk.name = $('.sk-name').value.trim() || sk.name;
+      sk.note = $('.sk-note').value.trim();
+    }
+    const meta = {
+      model: modelLabel(),
+      part: targetRec.meta.name,
+      partFile: targetRec.meta.file || null,
+      source: targetRec.meta.source || null,
+      note: sk.note || null,
+      savedAt: new Date().toISOString(),
+    };
+    const json = exportSketch(sk, meta);
+    const svg = sketchToSvg(sk, { refSegments: refSegs ?? st.sketchCtx?.refSegs ?? [] });
+    let saved = null;
+    try {
+      const resp = await projectFetch('/api/sketches', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: sk.name, part: targetRec.meta.name, json, svg }),
+      });
+      if (resp.ok) {
+        saved = await resp.json();
+        sk.savedPath = saved?.json || null;
+        if (sk === st.sketch) st.diskDirty = false;
+        putPartSketch(targetRec, sk);
+        if (!quiet) ctx.showToast(`saved to disk → ${saved.json}`);
+      } else if (!quiet) {
+        ctx.showToast(`could not save sketch to disk (${resp.status})`);
+      }
+    } catch (err) {
+      if (!quiet) ctx.showToast(`could not save sketch to disk: ${err.message}`);
+    }
+    return saved;
+  }
+
   async function sendToAgent() {
     if (!isSketching()) return;
     const sk = st.sketch;
@@ -2488,7 +3048,7 @@ export function createPartStudio(ctx) {
     try { png = compositePng(); } catch { png = null; }
     let saved = null;
     try {
-      const resp = await fetch('/api/sketches', {
+      const resp = await projectFetch('/api/sketches', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name: sk.name, part: rec.meta.name, json, svg, png }),
@@ -2499,6 +3059,7 @@ export function createPartStudio(ctx) {
       ctx.showToast(`could not save sketch files: ${err.message}`);
     }
     sk.sentPath = saved?.json || null;
+    st.diskDirty = false;
     putPartSketch(rec, sk);
     ctx.addSketchRequest({
       partId: rec.id, partName: rec.meta.name, group: rec.meta.group, source: rec.meta.source || null,
@@ -2513,15 +3074,19 @@ export function createPartStudio(ctx) {
   // ---------------------------------------------------------------------------
   return {
     toggle, enterPartView, exitPartView, startSketch, finishSketch, isPartView, isSketching,
+    toggleNeighbors, projectNeighborEdges, exportDxf: downloadDxf, saveSketchToDisk,
     getPartId: () => st.partId,
     partBox: () => { const r = partRec(); return r ? partWorldBox(r) : null; },
     onPartsChanged() {
       if (st.partId == null || ctx.state.parts.has(st.partId)) return;
       if (isSketching()) finishSketch(true);
+      clearTimeout(st.autoSaveTimer); st.autoSaveTimer = 0;
+      restoreNeighborVisuals();
       st.partId = null; st.snapshot = null;
       clearFaceHighlights();
       modeBar.classList.add('hidden'); partPanel.classList.add('hidden');
       document.body.classList.remove('part-view');
+      ctx.onPartView?.(false);
     },
     // Testing hooks
     _state: st,

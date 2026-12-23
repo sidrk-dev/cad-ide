@@ -805,9 +805,16 @@ export function extend(sk, eid, q, refCurves = []) {
   return true;
 }
 
+// The lines that form the corner at a point. A center rectangle also has a construction diagonal there.
+export function cornerLines(sk, pointId) {
+  const all = sk.entities.filter(e => e.type === 'line' && (e.p1 === pointId || e.p2 === pointId));
+  const real = all.filter(e => !e.construction);
+  return real.length === 2 ? real : all;
+}
+
 // Sketch fillet at a corner point shared by exactly two lines.
 export function fillet(sk, pointId, r) {
-  const lines = sk.entities.filter(e => e.type === 'line' && (e.p1 === pointId || e.p2 === pointId));
+  const lines = cornerLines(sk, pointId);
   if (lines.length !== 2 || !(r > 0)) return null;
   const V = P(sk, pointId);
   const far = lines.map(l => P(sk, l.p1 === pointId ? l.p2 : l.p1));
@@ -836,6 +843,234 @@ export function fillet(sk, pointId, r) {
   addConstraint(sk, { type: 'radius', e: arc.id, value: r, label: null });
   gcPoints(sk);
   return arc;
+}
+
+// Corner chamfer: trims two meeting lines back by distanceA / distanceB and
+// inserts a chamfer line segment between the trimmed endpoints.
+export function chamferCorner(doc, lineIdA, lineIdB, distanceA, distanceB = distanceA) {
+  const lineA = getEntity(doc, lineIdA);
+  const lineB = getEntity(doc, lineIdB);
+  if (!lineA || !lineB || lineA.id === lineB.id || lineA.type !== 'line' || lineB.type !== 'line') return null;
+  const dA = Number(distanceA), dB = Number(distanceB);
+  if (!(dA > 0) || !(dB > 0)) return null;
+
+  const endsA = [lineA.p1, lineA.p2];
+  const endsB = [lineB.p1, lineB.p2];
+  let sharedId = endsA.find(id => endsB.includes(id)) || null;
+  let vx, vy, keyA, keyB;
+
+  if (sharedId) {
+    const V = P(doc, sharedId);
+    if (!V) return null;
+    vx = V.x; vy = V.y;
+    keyA = lineA.p1 === sharedId ? 'p1' : 'p2';
+    keyB = lineB.p1 === sharedId ? 'p1' : 'p2';
+  } else {
+    // Allow non-merged lines whose infinite extensions meet cleanly.
+    const a1 = P(doc, lineA.p1), a2 = P(doc, lineA.p2);
+    const b1 = P(doc, lineB.p1), b2 = P(doc, lineB.p2);
+    if (!a1 || !a2 || !b1 || !b2) return null;
+    const x = intersect(
+      { kind: 'seg', a: [a1.x, a1.y], b: [a2.x, a2.y] },
+      { kind: 'seg', a: [b1.x, b1.y], b: [b2.x, b2.y] },
+      { extendA: true },
+    );
+    let ip = x[0];
+    if (!ip) {
+      const dx1 = a2.x - a1.x, dy1 = a2.y - a1.y, dx2 = b2.x - b1.x, dy2 = b2.y - b1.y;
+      const den = dx1 * dy2 - dy1 * dx2;
+      if (Math.abs(den) < 1e-12) return null;
+      const t = ((b1.x - a1.x) * dy2 - (b1.y - a1.y) * dx2) / den;
+      ip = [a1.x + t * dx1, a1.y + t * dy1];
+    }
+    [vx, vy] = ip;
+    keyA = Math.hypot(a1.x - vx, a1.y - vy) <= Math.hypot(a2.x - vx, a2.y - vy) ? 'p1' : 'p2';
+    keyB = Math.hypot(b1.x - vx, b1.y - vy) <= Math.hypot(b2.x - vx, b2.y - vy) ? 'p1' : 'p2';
+  }
+
+  const farA = P(doc, keyA === 'p1' ? lineA.p2 : lineA.p1);
+  const farB = P(doc, keyB === 'p1' ? lineB.p2 : lineB.p1);
+  if (!farA || !farB) return null;
+  const LA = Math.hypot(farA.x - vx, farA.y - vy);
+  const LB = Math.hypot(farB.x - vx, farB.y - vy);
+  if (LA < 1e-9 || LB < 1e-9) return null;
+  const uA = [(farA.x - vx) / LA, (farA.y - vy) / LA];
+  const uB = [(farB.x - vx) / LB, (farB.y - vy) / LB];
+  const cos = uA[0] * uB[0] + uA[1] * uB[1];
+  const theta = Math.acos(Math.max(-1, Math.min(1, cos)));
+  if (theta < 1e-3 || theta > Math.PI - 1e-3) return null;
+  if (dA >= LA || dB >= LB) return null;
+
+  const pA = addPoint(doc, vx + uA[0] * dA, vy + uA[1] * dA);
+  const pB = addPoint(doc, vx + uB[0] * dB, vy + uB[1] * dB);
+  lineA[keyA] = pA.id;
+  lineB[keyB] = pB.id;
+  doc.constraints = doc.constraints.filter(c => !(c.type === 'length' && (c.e === lineA.id || c.e === lineB.id)));
+
+  const seg = addEntity(doc, {
+    type: 'line',
+    p1: pA.id,
+    p2: pB.id,
+    construction: Boolean(lineA.construction && lineB.construction),
+  });
+  gcPoints(doc);
+  return seg;
+}
+
+// Fastener / fit annotation presets for robotics hardware.
+export const FASTENER_TAGS = [
+  'M2.5 clearance',
+  'M3 clearance',
+  'M3 heat-set',
+  'M4 clearance',
+  'M4 tap',
+  'M5 clearance',
+  'Ø8 H7 dowel',
+  '6001 bearing',
+  '6202 bearing',
+];
+
+export function setEntityTag(doc, entityId, tag) {
+  const e = getEntity(doc, entityId);
+  if (!e) return null;
+  const clean = tag == null ? '' : String(tag).trim();
+  if (!clean) delete e.tag;
+  else e.tag = clean;
+  return e;
+}
+
+// Clone a set of entities through a 2D point transform function, sharing
+// vertices within each generated instance and preserving tags/flags.
+function duplicateEntitiesTransformed(doc, entityIds, transform) {
+  const ids = Array.isArray(entityIds) ? entityIds : [entityIds];
+  const map = new Map();
+  const tp = (id) => {
+    if (map.has(id)) return map.get(id);
+    const p = P(doc, id);
+    if (!p) return null;
+    const [x, y] = transform(p.x, p.y);
+    const q = addPoint(doc, x, y);
+    map.set(id, q.id);
+    return q.id;
+  };
+  const created = [];
+  for (const id of ids) {
+    const e = getEntity(doc, id);
+    if (!e) continue;
+    const base = { construction: Boolean(e.construction) };
+    if (e.tag) base.tag = e.tag;
+    let copy = null;
+    if (e.type === 'circle') {
+      const c = tp(e.c);
+      if (c) copy = addEntity(doc, { ...base, type: 'circle', c, r: e.r });
+    } else if (e.type === 'point') {
+      const p = tp(e.p);
+      if (p) copy = addEntity(doc, { ...base, type: 'point', p });
+    } else if (e.type === 'line') {
+      const p1 = tp(e.p1), p2 = tp(e.p2);
+      if (p1 && p2) copy = addEntity(doc, { ...base, type: 'line', p1, p2 });
+    } else if (e.type === 'arc') {
+      const c = tp(e.c), p1 = tp(e.p1), p2 = tp(e.p2);
+      if (c && p1 && p2) copy = addEntity(doc, { ...base, type: 'arc', c, p1, p2 });
+    } else if (e.type === 'spline') {
+      const pts = e.pts.map(tp).filter(Boolean);
+      if (pts.length >= 2) copy = addEntity(doc, { ...base, type: 'spline', pts });
+    } else if (e.type === 'text') {
+      const p = tp(e.p);
+      if (p) copy = addEntity(doc, { ...base, type: 'text', p, text: e.text });
+    }
+    if (copy) created.push(copy);
+  }
+  return created;
+}
+
+// Circular / bolt-circle pattern around (centerX, centerY).
+export function circularPattern(
+  doc,
+  entityIds,
+  {
+    centerX = 0,
+    centerY = 0,
+    count = 4,
+    totalAngleDeg = 360,
+    includeOriginals = false,
+    addConstructionCircle = false,
+    boltCircle = false,
+  } = {},
+) {
+  const n = Math.round(Number(count));
+  const ids = (Array.isArray(entityIds) ? entityIds : [entityIds]).filter(id => getEntity(doc, id));
+  if (!ids.length || !(n >= 1)) return [];
+  const totalDeg = Number(totalAngleDeg);
+  const full = Math.abs(Math.abs(totalDeg) - 360) < 1e-9;
+  const stepRad = full
+    ? ((totalDeg >= 0 ? 1 : -1) * TAU) / n
+    : n > 1 ? ((totalDeg * Math.PI) / 180) / (n - 1) : 0;
+
+  const created = [];
+  const start = includeOriginals ? 0 : 1;
+  for (let i = start; i < n; i++) {
+    const a = i * stepRad;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    const batch = duplicateEntitiesTransformed(doc, ids, (x, y) => {
+      const dx = x - centerX, dy = y - centerY;
+      return [centerX + dx * ca - dy * sa, centerY + dx * sa + dy * ca];
+    });
+    created.push(...batch);
+  }
+
+  if (addConstructionCircle || boltCircle) {
+    const first = getEntity(doc, ids[0]);
+    let refPt = null;
+    if (first?.type === 'circle' || first?.type === 'arc') refPt = P(doc, first.c);
+    else if (first?.type === 'point' || first?.type === 'text') refPt = P(doc, first.p);
+    else if (first?.type === 'line') {
+      const a = P(doc, first.p1), b = P(doc, first.p2);
+      if (a && b) refPt = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    } else if (first?.type === 'spline' && first.pts.length) refPt = P(doc, first.pts[0]);
+    if (refPt) {
+      const r = Math.hypot(refPt.x - centerX, refPt.y - centerY);
+      if (r > 1e-6) {
+        const cp = addPoint(doc, centerX, centerY);
+        const bc = addEntity(doc, { type: 'circle', c: cp.id, r, construction: true, tag: `bolt circle Ø${round(2 * r, 2)}` });
+        created.boltCircle = bc;
+      }
+    }
+  }
+  return created;
+}
+
+// 1D / 2D linear pattern grid rotated by angleDeg.
+export function linearPattern(
+  doc,
+  entityIds,
+  {
+    countX = 2,
+    countY = 1,
+    spacingX = 10,
+    spacingY = 0,
+    angleDeg = 0,
+    includeOriginals = false,
+  } = {},
+) {
+  const nx = Math.round(Number(countX));
+  const ny = Math.round(Number(countY));
+  const ids = (Array.isArray(entityIds) ? entityIds : [entityIds]).filter(id => getEntity(doc, id));
+  if (!ids.length || !(nx >= 1) || !(ny >= 1)) return [];
+  const rad = (Number(angleDeg) * Math.PI) / 180;
+  const ca = Math.cos(rad), sa = Math.sin(rad);
+  const sx = Number(spacingX) || 0, sy = Number(spacingY) || 0;
+
+  const created = [];
+  for (let iy = 0; iy < ny; iy++) {
+    for (let ix = 0; ix < nx; ix++) {
+      if (!includeOriginals && ix === 0 && iy === 0) continue;
+      const dx = ix * sx * ca - iy * sy * sa;
+      const dy = ix * sx * sa + iy * sy * ca;
+      created.push(...duplicateEntitiesTransformed(doc, ids, (x, y) => [x + dx, y + dy]));
+    }
+  }
+  return created;
 }
 
 // Ordered chain of connected lines/arcs containing `eid`.
@@ -1252,18 +1487,19 @@ export function summarizeSketch(sk) {
   for (const e of sk.entities) {
     if (used.has(e.id)) continue;
     const tag = `${e.construction ? 'construction ' : ''}${e.use ? 'face-edge ' : ''}`;
+    const note = e.tag ? ` [${e.tag}]` : '';
     if (e.type === 'line') {
       const a = P(sk, e.p1), b = P(sk, e.p2);
-      out.push(`${tag}line ${e.id} ${pt(a)} → ${pt(b)}, length ${f(Math.hypot(b.x - a.x, b.y - a.y))} mm`);
+      out.push(`${tag}line ${e.id} ${pt(a)} → ${pt(b)}, length ${f(Math.hypot(b.x - a.x, b.y - a.y))} mm${note}`);
     } else if (e.type === 'circle') {
-      out.push(`${tag}circle ${e.id} center ${pt(P(sk, e.c))}, Ø${f(2 * e.r)} mm`);
+      out.push(`${tag}circle ${e.id} center ${pt(P(sk, e.c))}, Ø${f(2 * e.r)} mm${note}`);
     } else if (e.type === 'arc') {
       const { a1, a2, r, c } = arcAngles(sk, e);
-      out.push(`${tag}arc ${e.id} center ${pt(c)}, R${f(r)} mm, from ${pt(P(sk, e.p1))} to ${pt(P(sk, e.p2))} (ccw, ${f(((a2 - a1) * 180) / Math.PI)}°)`);
+      out.push(`${tag}arc ${e.id} center ${pt(c)}, R${f(r)} mm, from ${pt(P(sk, e.p1))} to ${pt(P(sk, e.p2))} (ccw, ${f(((a2 - a1) * 180) / Math.PI)}°)${note}`);
     } else if (e.type === 'spline') {
-      out.push(`${tag}spline ${e.id} through ${e.pts.map(id => pt(P(sk, id))).join(', ')}`);
+      out.push(`${tag}spline ${e.id} through ${e.pts.map(id => pt(P(sk, id))).join(', ')}${note}`);
     } else if (e.type === 'point') {
-      out.push(`point ${e.id} at ${pt(P(sk, e.p))}`);
+      out.push(`point ${e.id} at ${pt(P(sk, e.p))}${note}`);
     } else if (e.type === 'text') {
       out.push(`note at ${pt(P(sk, e.p))}: "${e.text}"`);
     }
@@ -1326,10 +1562,73 @@ export function exportSketch(sk, meta = {}) {
       const o = { ...e };
       if (o.type === 'circle') o.r = round(o.r);
       if (!o.construction) delete o.construction;
+      if (o.tag != null && String(o.tag).trim() !== '') o.tag = String(o.tag).trim();
+      else delete o.tag;
       return o;
     }),
     constraints: sk.constraints.map(c => ({ ...c, text: describeConstraint(sk, c) })),
   };
+}
+
+export const exportSketchForAgent = exportSketch;
+
+// Pure-JS zero-dependency DXF R12 (AC1009) ASCII exporter in millimeters.
+// Exports non-construction LINE, CIRCLE, ARC, and tessellated SPLINE entities.
+export function exportSketchDxf(doc, { layer = '0', splineSegments = 24 } = {}) {
+  const num = (v) => {
+    const x = Math.abs(v) < 1e-12 ? 0 : Number(v);
+    return Number.isFinite(x) ? x.toFixed(6).replace(/\.?0+$/, '') || '0' : '0';
+  };
+  const deg = (rad) => {
+    const d = ((rad * 180) / Math.PI) % 360;
+    return d < 0 ? d + 360 : d;
+  };
+  const lines = [];
+  const push = (...pairs) => {
+    for (let i = 0; i < pairs.length; i += 2) {
+      lines.push(String(pairs[i]), String(pairs[i + 1]));
+    }
+  };
+  const emitLine = (x1, y1, x2, y2) => {
+    push(0, 'LINE', 8, layer, 10, num(x1), 20, num(y1), 30, '0', 11, num(x2), 21, num(y2), 31, '0');
+  };
+
+  push(0, 'SECTION', 2, 'HEADER');
+  push(9, '$ACADVER', 1, 'AC1009');
+  push(9, '$INSUNITS', 70, 4); // 4 = millimeters
+  push(0, 'ENDSEC');
+
+  push(0, 'SECTION', 2, 'TABLES');
+  push(0, 'TABLE', 2, 'LAYER', 70, 1);
+  push(0, 'LAYER', 2, layer, 70, 0, 62, 7, 6, 'CONTINUOUS');
+  push(0, 'ENDTAB');
+  push(0, 'ENDSEC');
+
+  push(0, 'SECTION', 2, 'ENTITIES');
+  for (const e of doc.entities || []) {
+    if (e.construction) continue;
+    if (e.type === 'line') {
+      const a = P(doc, e.p1), b = P(doc, e.p2);
+      if (a && b) emitLine(a.x, a.y, b.x, b.y);
+    } else if (e.type === 'circle') {
+      const c = P(doc, e.c);
+      if (c && e.r > 0) push(0, 'CIRCLE', 8, layer, 10, num(c.x), 20, num(c.y), 30, '0', 40, num(e.r));
+    } else if (e.type === 'arc') {
+      const { a1, a2, r, c } = arcAngles(doc, e);
+      if (c && r > 0) {
+        push(0, 'ARC', 8, layer, 10, num(c.x), 20, num(c.y), 30, '0', 40, num(r), 50, num(deg(a1)), 51, num(deg(a2)));
+      }
+    } else if (e.type === 'spline') {
+      const pts = (e.pts || []).map(id => P(doc, id)).filter(Boolean).map(p => [p.x, p.y]);
+      const poly = splineSamples(pts, splineSegments);
+      for (let i = 0; i + 1 < poly.length; i++) {
+        emitLine(poly[i][0], poly[i][1], poly[i + 1][0], poly[i + 1][1]);
+      }
+    }
+  }
+  push(0, 'ENDSEC');
+  push(0, 'EOF');
+  return `${lines.join('\n')}\n`;
 }
 
 export function sketchToSvg(sk, { refSegments = [], padding = 6 } = {}) {

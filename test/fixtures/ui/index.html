@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<!-- Static test page for the design panel and flat view, with invented data.
+     Serve the repository root and open /test/fixtures/ui/index.html
+     ?scene=normal|tampered|clean|empty|broken|down   ?theme=light   ?narrow=1 -->
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Design panel test page</title>
+  <link rel="stylesheet" href="../../../public/style.css" />
+  <link rel="stylesheet" href="../../../public/design.css" />
+  <style>
+    html, body { height: auto; overflow: auto; }
+    main { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); gap: 20px; padding: 16px; align-items: start; }
+    main.narrow { grid-template-columns: 300px 300px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="design-panel-root"></div>
+    <div id="flat-view-root"></div>
+  </main>
+  <script type="module">
+    import { mountDesignPanel } from '../../../public/design-panel.js';
+    import { mountFlatView } from '../../../public/flat-view.js';
+    import { createFakeServer } from './fake-server.js';
+
+    const params = new URLSearchParams(location.search);
+    if (params.get('theme') === 'light') document.documentElement.dataset.theme = 'light';
+    if (params.has('narrow')) document.querySelector('main').classList.add('narrow');
+
+    const server = createFakeServer(params.get('scene') || 'normal');
+    window.selected = [];
+    window.server = server;
+    window.panel = mountDesignPanel(document.getElementById('design-panel-root'), {
+      ...server,
+      onSelectParts: (names) => window.selected.push(names),
+    });
+    window.flat = mountFlatView(document.getElementById('flat-view-root'), {
+      fetchJson: server.fetchJson,
+      modelId: 'demo',
+      partId: params.get('part') || 'cable_tray',
+    });
+  </script>
+</body>
+</html>

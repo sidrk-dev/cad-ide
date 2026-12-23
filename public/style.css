@@ -855,6 +855,8 @@ input[type="text"]:focus, input[type="number"]:focus {
   top: 12px;
   left: 50%;
   transform: translateX(-50%);
+  width: max-content; /* else half of the viewport is its limit */
+  max-width: min(520px, calc(100% - 24px));
   background: var(--paper);
   border: 1px solid var(--accent);
   border-left: 3px solid var(--accent);
@@ -867,7 +869,32 @@ input[type="text"]:focus, input[type="number"]:focus {
   box-shadow: var(--shadow);
   font-family: var(--font-mono);
   font-size: 11.5px;
+  pointer-events: none; /* it lies over toolbars */
 }
+#toast button { pointer-events: auto; }
+body.part-view #toast { top: 54px; }
+body.sketching #toast { top: 88px; }
+
+/* Below the toast, so that both can be read. */
+#earlier-work {
+  position: absolute;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(520px, calc(100% - 24px));
+  padding: 10px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  z-index: 29;
+  background: var(--paper);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+#earlier-work p { flex: 1 0 100%; }
+body.part-view #earlier-work { top: 106px; }
+body.sketching #earlier-work { display: none; }
 
 #measure-hud {
   position: absolute;
@@ -1122,11 +1149,12 @@ input[type="text"]:focus, input[type="number"]:focus {
 }
 
 /* ========================= Section Controls ========================= */
-.section-controls-head { display: flex; gap: 6px; }
+.section-controls-head { display: flex; flex-wrap: wrap; gap: 6px; }
 .section-controls-head > button { flex: 1; }
 .preset-row { display: flex; flex-wrap: wrap; gap: 5px; }
 .section-options-row {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   padding: 3px 2px;
 }
@@ -2090,8 +2118,16 @@ kbd {
   line-height: 1.4;
 }
 
+.quick-note-hint { margin: 4px 0 6px; color: var(--muted); font-size: 11px; line-height: 1.4; }
+
 /* ========================= Command Palette (Ctrl+K / ⌘K) ========================= */
+/* In reach at every width, while the rest of the bar scrolls under it. */
 .cmd-trigger-btn {
+  position: sticky;
+  right: 0;
+  z-index: 1;
+  flex-shrink: 0;
+  box-shadow: 0 0 0 10px var(--paper);
   padding: 0 7px;
   font-size: 11px;
   font-weight: 600;
@@ -3189,7 +3225,7 @@ body.sketching .ps-modebar { display: none; }
 .sk-summary { display: flex; flex-direction: column; gap: 3px; }
 .sk-sum-row { font: 11px var(--font-mono); color: var(--ink); line-height: 1.4; font-variant-numeric: tabular-nums; }
 .sk-sum-row.muted, .sk-empty { color: var(--muted); font-size: 11px; }
-.sk-card-actions { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+.sk-card-actions { flex-wrap: wrap; display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .sk-send:disabled { opacity: 0.45; cursor: default; }
 
 .sk-status {
@@ -3331,3 +3367,503 @@ body.part-view .ps-panel ~ #measure-hud { top: 52px; }
 
 #btn-hud-part-view kbd { font: 600 9px var(--font-mono); padding: 0 4px; margin-left: 4px; border: 1px solid var(--border, rgba(0,0,0,.15)); border-radius: 3px; opacity: .7; }
 body.part-view #btn-hud-part-view { display: none; }
+
+/* ============================================================================
+ * Robotics Panel, Measure v2, DFM, BOM Rollup & Queue (Light / Dark Editorial)
+ * ============================================================================ */
+
+/* Left-panel compact tab sizing with 5 tabs (Parts, BOM, Verify, Robot, Activity) */
+#left-panel .panel-tab {
+  padding: 8px 3px;
+  font-size: 10.5px;
+  gap: 2px;
+}
+
+/* Measure HUD v2 */
+.measure-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.measure-modes .mini-btn {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  padding: 2px 7px;
+}
+.measure-modes .mini-btn.active {
+  background: var(--active-bg);
+  color: var(--active-fg);
+  border-color: var(--active-bg);
+}
+.measure-snap-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: lowercase;
+  background: var(--accent-bg);
+  color: var(--accent);
+  border: 1px solid var(--accent);
+}
+.measure-snap-badge.snap-hole-center { background: var(--warn-bg); color: var(--warn); border-color: var(--warn); }
+.measure-snap-badge.snap-vertex { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
+.measure-snap-badge.snap-midpoint { background: var(--diff-bg); color: var(--diff); border-color: var(--diff); }
+.measure-snap-badge.snap-surface { background: var(--surface-alt); color: var(--muted); border-color: var(--line-strong); }
+
+.measure-pinned-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  padding-top: 5px;
+}
+.measure-pinned-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-dim);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 3px 5px;
+}
+.measure-pinned-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Robot Panel */
+.robot-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.robot-overlay-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.robot-toggle-chip {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  gap: 4px;
+}
+.robot-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.robot-subtabs .mini-btn {
+  flex: 1;
+  min-width: max-content;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  padding: 4px;
+  white-space: nowrap;
+}
+.robot-subtabs .mini-btn.active {
+  background: var(--active-bg);
+  color: var(--active-fg);
+  border-color: var(--active-bg);
+}
+.robot-subbody {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.robot-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.robot-empty {
+  padding: 10px 8px;
+  font-size: 11px;
+  color: var(--muted);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  text-align: center;
+}
+.robot-label {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ink-dim);
+}
+.robot-val {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.robot-com-card {
+  padding: 7px 9px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.robot-com-card.status-ok {
+  border-color: var(--ok);
+  background: var(--ok-bg);
+}
+.robot-com-card.status-unknown { border-style: dashed; }
+.robot-com-card.status-fail {
+  border-color: var(--error);
+  background: var(--error-bg);
+}
+.robot-com-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+.robot-com-meta {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-dim);
+  font-variant-numeric: tabular-nums;
+}
+.robot-branch,
+.robot-torque-section,
+.robot-ik-section {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.robot-joint-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.robot-joint-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10.5px;
+  color: var(--ink-dim);
+}
+.robot-joint-name {
+  font-family: var(--font-mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Gravity Torque Bars */
+.torque-bar,
+.robot-torque-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.robot-torque-head {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-dim);
+  font-variant-numeric: tabular-nums;
+}
+.robot-torque-track {
+  position: relative;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--surface-alt);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+.robot-torque-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.12s ease-out;
+}
+.robot-torque-fill.tone-ok { background: var(--ok); }
+.robot-torque-fill.tone-warn { background: var(--warn); }
+.robot-torque-fill.tone-fail { background: var(--error); }
+.robot-torque-cont-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--ink);
+  opacity: 0.7;
+}
+
+/* IK & Export Rows */
+.robot-ik-row {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr) auto;
+  gap: 4px;
+  align-items: center;
+}
+.robot-ik-input {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius);
+}
+.robot-ik-status {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--muted);
+}
+.robot-export-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+/* Harness / ECAD List & Table */
+.robot-list-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+.robot-list-row:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+.robot-list-row.has-fail {
+  border-color: var(--error);
+  background: var(--error-bg);
+  color: var(--ink);
+}
+.robot-list-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.robot-ecad-summary {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--ink-dim);
+}
+.robot-ecad-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.robot-ecad-table th,
+.robot-ecad-table td {
+  padding: 3px 5px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+}
+.robot-ecad-table th {
+  color: var(--muted);
+  font-weight: 600;
+  background: var(--surface-alt);
+}
+.robot-ecad-table tr.fit-fail td {
+  background: var(--error-bg);
+  color: var(--error);
+  font-weight: 600;
+}
+.robot-ecad-table tr.fit-pass td:last-child {
+  color: var(--ok);
+  font-weight: 600;
+}
+.robot-bow-warn.is-fail {
+  border-color: var(--danger, #dc2626);
+  color: var(--danger, #dc2626);
+}
+.robot-bow-warn {
+  padding: 5px 7px;
+  border: 1px solid var(--warn);
+  background: var(--warn-bg);
+  color: var(--warn);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+/* Verification Gate Pills (G1–G7) */
+.robot-gates-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.gate-pill,
+.gate-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  color: #fff;
+  background: var(--muted);
+  white-space: nowrap;
+}
+.gate-pill.pass, .gate-badge.gate-pass { background: #16a34a; color: #fff; }
+.gate-pill.warn, .gate-badge.gate-warn { background: #d97706; color: #fff; }
+.gate-pill.fail, .gate-badge.gate-fail { background: #dc2626; color: #fff; }
+.gate-pill.stale, .gate-badge.gate-stale { background: #6b7280; color: #fff; }
+.gate-pill.carried-fail, .gate-badge.gate-carried-fail { background: #991b1b; color: #fff; }
+.robot-gates-details {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.robot-gate-detail {
+  padding: 4px 7px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--muted);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-dim);
+}
+.robot-gate-detail.gate-pass { border-left-color: #16a34a; }
+.robot-gate-detail.gate-warn { border-left-color: #d97706; }
+.robot-gate-detail.gate-fail { border-left-color: #dc2626; }
+.robot-gate-detail.gate-carried-fail { border-left-color: #991b1b; }
+
+/* Agent Queue Items */
+.robot-queue-form {
+  display: flex;
+  gap: 4px;
+}
+.robot-queue-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 7px;
+  font-size: 11px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius);
+}
+.queue-item,
+.robot-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  font-size: 10.5px;
+}
+.robot-status-pill {
+  padding: 1px 5px;
+  border-radius: 2px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  color: #fff;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.robot-queue-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--ink);
+  word-break: break-word;
+}
+.robot-status-select {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  padding: 2px 3px;
+  background: var(--paper);
+  color: var(--ink);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius);
+}
+
+/* BOM Rollup Bar & Parity Banner (light/dark safe overrides) */
+.bom-rollup-bar,
+.bom-rollup {
+  margin: 0 0 8px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+.bom-parity-banner {
+  margin: 0 0 8px;
+  padding: 6px 9px;
+  border: 1px solid var(--warn) !important;
+  border-radius: var(--radius);
+  background: var(--warn-bg) !important;
+  color: var(--warn) !important;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+/* DFM Card */
+.dfm-card,
+.print-dfm-section {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-alt);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink);
+}
+.print-dfm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.print-dfm-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-dim);
+}

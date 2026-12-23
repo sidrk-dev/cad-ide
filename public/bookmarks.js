@@ -1,6 +1,8 @@
 // Inspection view bookmarks (per-model localStorage + shareable URL hash + 1–9 / Shift+1–9 shortcuts).
 
-const STORAGE_PREFIX = 'cad-ide.views.v1.';
+import { projectKey } from './project-store.js';
+
+const STORAGE_PREFIX = 'cad-ide.views.v2.';
 const HASH_PARAM = 'view';
 
 function roundNum(n, decimals = 3) {
@@ -253,7 +255,7 @@ export function createBookmarksController(api) {
   let bookmarks = [];
   let appliedHash = null;
 
-  const storageKey = () => STORAGE_PREFIX + (modelId || 'local');
+  const storageKey = () => projectKey(STORAGE_PREFIX, modelId || 'local');
 
   function sanitizeStored(list) {
     if (!Array.isArray(list)) return [];
@@ -282,7 +284,7 @@ export function createBookmarksController(api) {
   function readBookmarks() {
     bookmarks = [];
     try {
-      const raw = localStorage.getItem(storageKey());
+      const raw = storageKey() && localStorage.getItem(storageKey());
       if (raw) bookmarks = sanitizeStored(JSON.parse(raw));
     } catch {
       bookmarks = [];
@@ -291,7 +293,7 @@ export function createBookmarksController(api) {
 
   function writeBookmarks() {
     try {
-      localStorage.setItem(storageKey(), JSON.stringify(bookmarks));
+      if (storageKey()) localStorage.setItem(storageKey(), JSON.stringify(bookmarks));
     } catch {
       api.showToast('could not save views to local storage');
     }

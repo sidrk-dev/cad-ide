@@ -7,8 +7,63 @@ import { readInsertionData } from './lib/insertion.mjs';
 import { readKinematics } from './lib/kinematics.mjs';
 import { readPrintabilityData } from './lib/printability.mjs';
 import { readVerificationReport } from './lib/verify.mjs';
+import { loadProjectConfig, resolvePartMaterial } from './lib/project-config.mjs';
+import { detectStepBackend, convertStepWithOcp, readStepMeta } from './lib/step-loader.mjs';
+import { NEUTRAL_DIR, findProgram } from './lib/find-program.mjs';
+import { runGit } from './lib/safe-git.mjs';
+import { sameForm } from './lib/plain-text.mjs';
+import { stepScript } from './lib/step-tcl.mjs';
+import { createB123dService } from './lib/b123d-build.mjs';
+import { createSheetService } from './lib/sheet-service.mjs';
+import { createDesignService } from './lib/design/service.mjs';
+import { createDesignRoutes } from './lib/design/routes.mjs';
+import {
+  readRobotKinematics,
+  computeForwardKinematics,
+  computeMeshTransforms,
+  solveIK,
+  computeCenterOfMassAndStability,
+  computeGravityTorques,
+  exportUrdf,
+  exportMjcf,
+  exportStudioRobot,
+  importStudioRobot,
+  validateStudioRobot,
+} from './lib/robot-kinematics.mjs';
+import {
+  parseStlTriangles as parseGeomStlTriangles,
+  analyzeMeshClosure,
+  buildTriangleBvh,
+  makeKeepoutCheck,
+  poseParts,
+  verifyStaticCollisions,
+  verifyKinematicSweep,
+  runRoboticsDfm,
+  checkIsoBores,
+} from './lib/geometry-verify.mjs';
+import { readHarnessSpec, evaluateHarnesses, generateWireSchedule } from './lib/harness.mjs';
+import { kicadSpecToBoard, readEcadSpec, verifyEcadMcad } from './lib/ecad-mcad.mjs';
+import {
+  computeSourceFingerprint,
+  evaluateGates,
+  renderGatesReportMarkdown,
+  saveGateState,
+  loadGateState,
+} from './lib/gates.mjs';
+import {
+  listRequests,
+  createRequest,
+  updateRequestStatus,
+  deleteRequest,
+  listSketches,
+  readSketch,
+  saveCapture,
+  listCaptures,
+} from './lib/agent-queue.mjs';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
@@ -72,18 +127,44 @@ function parseArgs(argv) {
 
 const OPTS = parseArgs(process.argv);
 const CACHE_DIR = path.join(OPTS.root, '.viewer_cache');
+const INVALID_MESH_GRACE_MS = 600;
+const SAFETY_POLL_MS = 15000;
+const FALLBACK_POLL_MS = 1500;
+
+function getInitialModelDir() {
+  if (!OPTS.initialModel) return null;
+  try {
+    const st = fs.statSync(OPTS.initialModel);
+    return st.isDirectory() ? OPTS.initialModel : path.dirname(OPTS.initialModel);
+  } catch {
+    return null;
+  }
+}
+
+const rootProjectConfig = loadProjectConfig(OPTS.root, getInitialModelDir());
+
+function getSkipDirs(projectConfig) {
+  const configured = projectConfig?.discovery?.skipDirs;
+  if (Array.isArray(configured)) return new Set(configured);
+  return SKIP_DIRS;
+}
 
 // In-memory registries and caches
 const customModels = new Map(); // id -> model descriptor
 const statHashCache = new Map(); // absPath -> { size, mtimeMs, hash, triCount }
+const invalidMeshGrace = new Map(); // absPath -> { sinceMs, part }
 const MAX_STAT_HASH_CACHE = 4000;
 const WATCHER_IDLE_MS = Math.max(50, Number(process.env.CAD_IDE_WATCHER_IDLE_MS || 5000));
-const sourceHintCache = new Map(); // parentDir -> { mtimeKey, map }
+const sourceHintCache = new Map(); // cacheKey -> { mtimeKey, map }
 const modelSnapshots = new Map(); // modelId -> { revision, partsById: Map, groups: [], scannedAt }
 const sseClients = new Map(); // clientId -> { res, modelId }
-const modelWatchers = new Map(); // modelId -> { watchers: [], timer, debounceTimers: Map }
+const modelWatchers = new Map(); // modelId -> { watchers: [], timer, dispose, ... }
+const pendingCaptureWaiters = new Set(); // { requestId, resolve, reject, timer }
 
 let nextClientId = 1;
+
+/** Tells what the browser keeps for this project from what it keeps for others, without its path. */
+const PROJECT_ID = crypto.createHash('sha256').update(`cad-ide project ${process.platform === 'win32' ? OPTS.root.toLowerCase() : OPTS.root}`).digest('hex').slice(0, 20);
 
 function makeModelId(absPath) {
   const rel = path.relative(OPTS.root, absPath);
@@ -100,6 +181,7 @@ function naturalCompareDesc(a, b) {
 async function discoverModels(rootDir) {
   const models = [];
   const seenPaths = new Set();
+  const skipDirs = getSkipDirs(loadProjectConfig(OPTS.root)); // the main project's settings, for a trial too
 
   async function walk(dir, depth) {
     if (depth > 3) return;
@@ -118,7 +200,7 @@ async function discoverModels(rootDir) {
       if (ent.name.startsWith('.') && ent.name !== '.viewer_cache') continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
-        if (!SKIP_DIRS.has(ent.name)) subdirs.push(full);
+        if (!skipDirs.has(ent.name)) subdirs.push(full);
       } else if (ent.isFile()) {
         const ext = path.extname(ent.name).toLowerCase();
         if (MESH_EXTS.has(ext)) {
@@ -152,7 +234,7 @@ async function discoverModels(rootDir) {
 
     if (meshFiles.length > 0 && !seenPaths.has(dir)) {
       seenPaths.add(dir);
-      const rel = path.relative(rootDir, dir).split(path.sep).join('/') || path.basename(dir);
+      const rel = path.relative(rootDir, dir).split(path.sep).join('/') || path.basename(OPTS.root) || 'project'; // a trial is measured in a folder of another name
       const parent = path.dirname(dir);
       const hasPartsTxt = fs.existsSync(path.join(dir, 'parts.txt')) || fs.existsSync(path.join(parent, 'parts.txt'));
       const hasManifest = fs.existsSync(path.join(dir, 'manifest.json')) || fs.existsSync(path.join(parent, 'manifest.json'));
@@ -183,6 +265,8 @@ async function discoverModels(rootDir) {
   }
 
   await walk(rootDir, 0);
+
+  if (rootDir !== OPTS.root) return models; // a trial folder has no models from the command line
 
   // Include initialModel if outside or specific
   if (OPTS.initialModel && fs.existsSync(OPTS.initialModel) && !seenPaths.has(OPTS.initialModel)) {
@@ -265,8 +349,9 @@ async function inspectMeshFile(absPath) {
     }
   }
 
+  const fullHash = crypto.createHash('sha256').update(buf).digest('hex');
   const hash = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 12);
-  const info = { size: st.size, mtimeMs: st.mtimeMs, hash, triCount, valid };
+  const info = { size: st.size, mtimeMs: st.mtimeMs, hash, fullHash, triCount, valid };
   if (valid) {
     if (statHashCache.has(absPath)) statHashCache.delete(absPath);
     statHashCache.set(absPath, info);
@@ -377,22 +462,112 @@ async function findPrintableStls(modelDir) {
   return set;
 }
 
-// Optional: lightweight source-code line lookup for part names in sibling .py / .scad files
-async function findSourceHints(modelDir) {
+// Convert a simple glob (supports **, *, ?, {a,b}) to a RegExp matching POSIX relative paths.
+function globToRegExp(glob) {
+  const normalized = String(glob || '').replace(/\\/g, '/').replace(/^\.\//, '');
+  let re = '^';
+  for (let i = 0; i < normalized.length; i++) {
+    const ch = normalized[i];
+    if (ch === '*') {
+      if (normalized[i + 1] === '*') {
+        if (normalized[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else if (ch === '{') {
+      const close = normalized.indexOf('}', i + 1);
+      if (close > i) {
+        const alts = normalized.slice(i + 1, close).split(',').map(s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        re += `(?:${alts.join('|')})`;
+        i = close;
+      } else {
+        re += '\\{';
+      }
+    } else if (/[.+^$()|[\]\\]/.test(ch)) {
+      re += '\\' + ch;
+    } else {
+      re += ch;
+    }
+  }
+  re += '$';
+  return new RegExp(re, 'i');
+}
+
+// Optional: lightweight source-code line lookup for part names in sibling files
+// and recursive globs (depth <= 4) from cad-ide.json discovery.recursiveSourceGlobs.
+async function findSourceHints(modelDir, projectConfig = null) {
   const parent = path.dirname(modelDir);
-  let files = [];
+  const recursiveGlobs = Array.isArray(projectConfig?.discovery?.recursiveSourceGlobs)
+    ? projectConfig.discovery.recursiveSourceGlobs.filter((g) => typeof g === 'string' && g.trim())
+    : [];
+  const skipDirs = getSkipDirs(projectConfig);
+
+  const fileSet = new Set();
+  const files = [];
+  const pushFile = (abs) => {
+    const resolved = path.resolve(abs);
+    if (!fileSet.has(resolved)) {
+      fileSet.add(resolved);
+      files.push(resolved);
+    }
+  };
+
   try {
     const entries = await fsp.readdir(parent, { withFileTypes: true });
     for (const e of entries) {
       if (e.isFile() && /\.(py|scad|ts|js)$/i.test(e.name) && e.name !== 'view.py' && e.name !== 'plates.py') {
-        files.push(path.join(parent, e.name));
+        pushFile(path.join(parent, e.name));
       }
     }
-  } catch {
-    return new Map();
+  } catch {}
+
+  if (recursiveGlobs.length > 0) {
+    const matchers = recursiveGlobs.map(globToRegExp);
+    const searchBases = [OPTS.root];
+    if (path.resolve(parent) !== path.resolve(OPTS.root)) {
+      const relParent = path.relative(OPTS.root, parent);
+      if (relParent && !relParent.startsWith('..') && !path.isAbsolute(relParent)) {
+        searchBases.push(parent);
+      }
+    }
+    const maxDepth = 4;
+    const walkGlobs = async (baseDir, curDir, depth) => {
+      if (depth > maxDepth) return;
+      let entries;
+      try {
+        entries = await fsp.readdir(curDir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (e.name.startsWith('.')) continue;
+        const abs = path.join(curDir, e.name);
+        if (e.isDirectory()) {
+          if (!skipDirs.has(e.name)) await walkGlobs(baseDir, abs, depth + 1);
+        } else if (e.isFile()) {
+          const relPosix = path.relative(baseDir, abs).split(path.sep).join('/');
+          if (matchers.some((rx) => rx.test(relPosix))) {
+            pushFile(abs);
+          }
+        }
+      }
+    };
+    for (const base of searchBases) {
+      await walkGlobs(base, base, 0);
+    }
   }
 
-  let mtimeKey = '';
+  if (files.length === 0) return new Map();
+
+  let mtimeKey = recursiveGlobs.join('|') + '::';
   for (const f of files) {
     try {
       const st = await fsp.stat(f);
@@ -400,7 +575,8 @@ async function findSourceHints(modelDir) {
     } catch {}
   }
 
-  const cached = sourceHintCache.get(parent);
+  const cacheKey = `${parent}::${recursiveGlobs.join(',')}`;
+  const cached = sourceHintCache.get(cacheKey);
   if (cached && cached.mtimeKey === mtimeKey) return cached.map;
 
   const map = new Map();
@@ -424,25 +600,29 @@ async function findSourceHints(modelDir) {
     } catch {}
   }
 
-  sourceHintCache.set(parent, { mtimeKey, map });
+  sourceHintCache.set(cacheKey, { mtimeKey, map });
   return map;
+}
+
+/** Git on a folder of the project, without any program that its settings name. Throws when Git fails. */
+async function readGit(dir, args, options = {}) {
+  const result = await runGit(path.resolve(dir), args, { ...options, projectDir: OPTS.root });
+  if (!result.ok) throw new Error(result.message);
+  return result;
 }
 
 // Git status map for files inside modelDir (non-fatal if not a git repo)
 async function getGitStatusMap(targetDir) {
   const result = { isGitRepo: false, repoRoot: null, files: new Map() };
   try {
-    const { stdout: topOut } = await execFileAsync('git', ['rev-parse', '--show-toplevel'], { cwd: targetDir });
+    const { stdout: topOut } = await readGit(targetDir, ['rev-parse', '--show-toplevel']);
     const repoRoot = topOut.trim();
     if (!repoRoot) return result;
     result.isGitRepo = true;
     result.repoRoot = repoRoot;
 
     const relDir = path.relative(repoRoot, targetDir) || '.';
-    const { stdout } = await execFileAsync('git', ['status', '--porcelain', '--untracked-files=all', '--', relDir], {
-      cwd: repoRoot,
-      maxBuffer: 4 * 1024 * 1024,
-    });
+    const { stdout } = await readGit(repoRoot, ['status', '--porcelain', '--untracked-files=all', '--ignore-submodules=dirty', '--', relDir]);
     for (const line of stdout.split(/\r?\n/)) {
       if (!line || line.length < 4) continue;
       const xy = line.slice(0, 2);
@@ -471,104 +651,68 @@ function fallbackColorFor(groupOrName) {
   return FALLBACK_PALETTE[h % FALLBACK_PALETTE.length];
 }
 
-// Convert a STEP file to named STLs using OpenCASCADE DRAWEXE
-async function ensureStepConverted(stepAbsPath) {
+let ownStepDir = null; // conversions for trials, outside the project
+// Convert a STEP file to named STLs using OCP (preferred on all platforms) or OpenCASCADE DRAWEXE fallback.
+// `own` keeps the result in a folder of this server, by content, where the project cannot change it.
+async function ensureStepConverted(stepAbsPath, projectConfig = null, { own = false } = {}) {
   const st = await fsp.stat(stepAbsPath);
   const slug = path.basename(stepAbsPath, path.extname(stepAbsPath)).replace(/[^A-Za-z0-9_-]/g, '_');
-  const hash = crypto.createHash('sha1').update(`${stepAbsPath}:${st.size}:${st.mtimeMs}`).digest('hex').slice(0, 10);
-  const outDir = path.join(CACHE_DIR, `step_${slug}_${hash}`);
+  // v2: one world-placed STL per occurrence; older cache folders are not reused
+  if (own) ownStepDir ??= fs.mkdtempSync(path.join(os.tmpdir(), 'cad-ide-steps-'));
+  const outDir = own
+    ? path.join(ownStepDir, crypto.createHash('sha256').update(await fsp.readFile(stepAbsPath)).digest('hex'))
+    : path.join(CACHE_DIR, `step_${slug}_${crypto.createHash('sha1').update(`v2:${stepAbsPath}:${st.size}:${st.mtimeMs}`).digest('hex').slice(0, 10)}`);
   const markerPath = path.join(outDir, 'manifest.json');
 
   if (fs.existsSync(markerPath)) return outDir;
 
   await fsp.mkdir(outDir, { recursive: true });
-  const tclPath = path.join(outDir, '_convert.tcl');
-  const tclEsc = s => s.replace(/\\/g, '/');
+  const backend = detectStepBackend(projectConfig || rootProjectConfig, { projectDir: OPTS.root });
 
-  // Tcl script for OpenCASCADE DRAWEXE to extract named solids from STEP
-  const tclScript = `
-pload ALL
-catch {XClose D}
-ReadStep D "${tclEsc(stepAbsPath)}"
-set outdir "${tclEsc(outDir)}"
-set meta {}
-set idx 0
-
-proc safeName {s idx} {
-  set clean [regsub -all {[^A-Za-z0-9_.-]} $s "_"]
-  set clean [string trim $clean "_"]
-  if {$clean eq ""} { set clean "Part_$idx" }
-  return $clean
-}
-
-set labels [XGetFreeShapes D]
-set seen {}
-
-proc dumpLabel {doc lbl group outdir} {
-  upvar 1 idx idx
-  upvar 1 meta meta
-  upvar 1 seen seen
-  set name ""
-  catch { set name [string trim [GetName $doc $lbl]] }
-  set isAssy 0
-  catch { set isAssy [XIsAssembly $doc $lbl] }
-  set isRef 0
-  catch { set isRef [XIsReference $doc $lbl] }
-  if {$isAssy} {
-    set grpName [expr {$name ne "" ? $name : $group}]
-    set children ""
-    catch { set children [XGetReferredShape $doc $lbl] }
-    set comps ""
-    catch { set comps [XGetComponents $doc $lbl] }
-    foreach c $comps {
-      dumpLabel $doc $c $grpName $outdir
-    }
-    return
-  }
-  set shName "sh_$idx"
-  if {[catch { XGetShape $shName $doc $lbl }]} { return }
-  set sname [safeName $name $idx]
-  if {[dict exists $seen $sname]} {
-    set n [expr {[dict get $seen $sname] + 1}]
-    dict set seen $sname $n
-    set sname "\${sname}_$n"
-  } else {
-    dict set seen $sname 1
-  }
-  set stlFile "$outdir/$sname.stl"
-  if {![catch { incmesh $shName 0.15; writestl $shName $stlFile 1 }]} {
-    lappend meta [list $sname $group "$sname.stl"]
-    incr idx
-  }
-}
-
-foreach l $labels {
-  dumpLabel D $l "Assembly" $outdir
-}
-
-if {$idx == 0} {
-  # Fallback: flat stepread & explode solids
-  stepread "${tclEsc(stepAbsPath)}" sh *
-  set solids [explode sh_1 so]
-  foreach s $solids {
-    set sname "Solid_$idx"
-    set stlFile "$outdir/$sname.stl"
-    if {![catch { incmesh $s 0.15; writestl $s $stlFile 1 }]} {
-      lappend meta [list $sname "STEP Solids" "$sname.stl"]
-      incr idx
+  if (backend === 'ocp') {
+    try {
+      const ocpRes = await convertStepWithOcp({
+        stepPath: stepAbsPath,
+        outDir,
+        projectDir: OPTS.root,
+      });
+      const stepMeta = ocpRes?.meta || readStepMeta(outDir);
+      const parts = Array.isArray(stepMeta?.parts)
+        ? stepMeta.parts
+          .filter((p) => p && p.file && fs.existsSync(path.join(outDir, p.file)))
+          .map((p) => ({
+            name: p.name,
+            displayName: p.displayName || p.name,
+            group: p.group || 'Assembly',
+            file: p.file,
+            ...(p.colorHex ? { color: p.colorHex } : {}),
+            ...(p.isInstance !== undefined ? { isInstance: p.isInstance } : {}),
+            ...(p.transform ? { transform: p.transform } : {}),
+            ...(p.volumeMm3 !== undefined ? { volumeMm3: p.volumeMm3 } : {}),
+            ...(p.comMm ? { comMm: p.comMm } : {}),
+            ...(p.watertight !== undefined ? { watertight: p.watertight } : {}),
+          }))
+        : [];
+      const manifest = {
+        title: path.basename(stepAbsPath),
+        sourceStep: stepAbsPath,
+        backend: 'ocp',
+        upAxis: 'Z',
+        parts,
+      };
+      await fsp.writeFile(markerPath, JSON.stringify(manifest, null, 2), 'utf8');
+      return outDir;
+    } catch (err) {
+      console.warn('[viewer] OCP STEP conversion failed, falling back to DRAWEXE:', err?.message || err);
     }
   }
-}
 
-set fp [open "$outdir/_parts.tsv" w]
-foreach row $meta {
-  puts $fp "[lindex $row 0]\t[lindex $row 1]\t[lindex $row 2]"
-}
-close $fp
-exit
-`;
+  if (backend === 'none') {
+    throw new Error('No STEP conversion backend available (install Python OCP or OpenCASCADE DRAWEXE)');
+  }
 
-  await fsp.writeFile(tclPath, tclScript, 'utf8');
+
+
 
   const env = {
     ...process.env,
@@ -582,16 +726,18 @@ exit
   env.CSF_SHMessage = `${env.CASROOT}/resources/SHMessage`;
   env.CSF_StandardDefaults = `${env.CASROOT}/resources/StdResource`;
   env.CSF_XCAFDefaults = `${env.CASROOT}/resources/StdResource`;
-  if (fs.existsSync(path.join(OPTS.root, 'libs'))) {
-    env.LD_LIBRARY_PATH = path.join(OPTS.root, 'libs');
-  }
 
-  await execFileAsync('DRAWEXE', ['-b', '-f', tclPath], {
-    cwd: OPTS.root,
-    env,
-    timeout: 180000,
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  const drawexe = findProgram('DRAWEXE', { projectDir: OPTS.root });
+  if (!drawexe) throw new Error('DRAWEXE not found');
+  // DRAWEXE puts the name after -f into a Tcl command as it is, so the script gets a plain name in a
+  // folder of its own, and never lies in the project.
+  const scriptDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'cad-ide-tcl-'));
+  try {
+    await fsp.writeFile(path.join(scriptDir, 'convert.tcl'), stepScript(stepAbsPath, outDir), 'utf8');
+    await execFileAsync(drawexe, ['-b', '-f', 'convert.tcl'], { cwd: scriptDir, env, timeout: 180000, maxBuffer: 16 * 1024 * 1024 });
+  } finally {
+    await fsp.rm(scriptDir, { recursive: true, force: true }).catch(() => {});
+  }
 
   const parts = [];
   try {
@@ -615,26 +761,43 @@ exit
   return outDir;
 }
 
-// Collect all mesh files for a model (directory or single file)
-async function scanModel(modelEntry) {
+// Collect all mesh files for a model (directory or single file). `root` is another folder for a trial:
+// its files are read there, settings still come from the main project, and nothing is remembered.
+async function scanModel(modelEntry, { root = OPTS.root } = {}) {
+  const isMain = root === OPTS.root;
   let baseDir = modelEntry.path;
   let singleFile = null;
+  const cfgDir = modelEntry.kind === 'dir' ? modelEntry.path : path.dirname(modelEntry.path);
+  const projectConfig = loadProjectConfig(OPTS.root, isMain ? cfgDir : path.join(OPTS.root, path.relative(root, cfgDir)));
+  const skipDirs = getSkipDirs(projectConfig);
 
   if (modelEntry.kind === 'step') {
-    baseDir = await ensureStepConverted(modelEntry.path);
+    baseDir = await ensureStepConverted(modelEntry.path, projectConfig, { own: !isMain });
   } else if (modelEntry.kind === 'file') {
     baseDir = path.dirname(modelEntry.path);
     singleFile = path.basename(modelEntry.path);
   }
 
-  const [manifest, assemblyMeta, printableSet, sourceHints, gitInfo, bom] = await Promise.all([
+  const prevSnap = isMain ? modelSnapshots.get(modelEntry.id) || null : null;
+  const [manifest, assemblyMeta, printableSet, sourceHints, gitInfo, bom, printability] = await Promise.all([
     loadManifestMeta(baseDir),
     loadAssemblyMeta(baseDir),
     findPrintableStls(baseDir),
-    findSourceHints(baseDir),
+    findSourceHints(baseDir, projectConfig),
     getGitStatusMap(baseDir),
-    readHardwareBom(modelEntry, OPTS.root),
+    readHardwareBom(modelEntry, root),
+    readPrintabilityData(modelEntry, root),
   ]);
+
+  const stepMetaDoc = readStepMeta(baseDir);
+  const stepPartsByFile = new Map();
+  const stepPartsByName = new Map();
+  if (stepMetaDoc && Array.isArray(stepMetaDoc.parts)) {
+    for (const sp of stepMetaDoc.parts) {
+      if (sp?.file && !stepPartsByFile.has(sp.file)) stepPartsByFile.set(sp.file, sp);
+      if (sp?.name && !stepPartsByName.has(sp.name)) stepPartsByName.set(sp.name, sp);
+    }
+  }
 
   const manifestPartsByFile = new Map();
   const manifestPartsByName = new Map();
@@ -670,7 +833,7 @@ async function scanModel(modelEntry) {
         const abs = path.join(dir, e.name);
         const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
         if (e.isDirectory()) {
-          if (!SKIP_DIRS.has(e.name)) await collect(abs, rel);
+          if (!skipDirs.has(e.name)) await collect(abs, rel);
         } else if (e.isFile()) {
           const ext = path.extname(e.name).toLowerCase();
           if (MESH_EXTS.has(ext)) {
@@ -682,31 +845,75 @@ async function scanModel(modelEntry) {
     await collect(baseDir, '');
   }
 
+  const nowMs = Date.now();
+  const overrideRegexes = Array.isArray(projectConfig?.materials?.overrides)
+    ? projectConfig.materials.overrides.map((r) => {
+        try { return r?.pattern ? new RegExp(r.pattern, r.flags || 'i') : null; } catch { return null; }
+      }).filter(Boolean)
+    : [];
+
   const parts = [];
+  const unreadable = []; // left out of parts, so a comparison of all parts would be incomplete
   for (const f of discoveredFiles) {
     let info;
+    let inspectFailed = false;
     try {
       info = await inspectMeshFile(f.absPath);
+      if (!info.valid) inspectFailed = true;
     } catch {
+      inspectFailed = true;
+    }
+    if (inspectFailed) {
+      const prevPart = prevSnap?.partsById?.get(f.relPath);
+      if (prevPart) {
+        let grace = invalidMeshGrace.get(f.absPath);
+        if (!grace) {
+          grace = { sinceMs: nowMs, part: prevPart };
+          invalidMeshGrace.set(f.absPath, grace);
+        }
+        if (nowMs - grace.sinceMs < INVALID_MESH_GRACE_MS) {
+          parts.push({ ...grace.part });
+          continue;
+        }
+        invalidMeshGrace.delete(f.absPath);
+      }
+      unreadable.push(f.relPath);
       continue;
     }
-    if (!info.valid) continue;
+    invalidMeshGrace.delete(f.absPath);
 
     const ext = path.extname(f.relPath).toLowerCase().slice(1);
     const stem = path.basename(f.relPath, path.extname(f.relPath));
     const subFolder = path.dirname(f.relPath);
     const mMeta = manifestPartsByFile.get(f.relPath) || manifestPartsByName.get(stem);
     const aMeta = assemblyMeta?.partMeta.get(stem);
+    const sMeta = stepPartsByFile.get(f.relPath) || stepPartsByName.get(stem) || null;
 
     // When an assembly folder has an authoritative parts.txt, skip stale orphan STLs left over from deleted parts
     if (!singleFile && assemblyMeta && assemblyMeta.partMeta.size > 0 && !aMeta && !mMeta) {
       continue;
     }
 
-    const name = mMeta?.name || stem;
-    const group = mMeta?.group || aMeta?.group || (subFolder !== '.' ? subFolder : 'Parts');
-    const color = mMeta?.color || aMeta?.color || fallbackColorFor(group);
-    const material = mMeta?.material || aMeta?.material || 'default';
+    const name = sameForm(mMeta?.name || sMeta?.name || stem);
+    const group = mMeta?.group || aMeta?.group || sMeta?.group || (subFolder !== '.' ? subFolder : 'Parts');
+    const color = mMeta?.color || aMeta?.color || sMeta?.colorHex || fallbackColorFor(group);
+    const printMeta = printability?.byPart?.[name] || printability?.byPart?.[stem] || null;
+    const matResolved = resolvePartMaterial(name, mMeta, printMeta, projectConfig);
+    const hasExplicitMat = Boolean(
+      mMeta?.material ||
+      printMeta?.material ||
+      overrideRegexes.some((rx) => rx.test(name)),
+    );
+    const material = hasExplicitMat
+      ? matResolved.material
+      : (aMeta?.material || matResolved.material || 'default');
+    // Only what the project says, never a default or a guess from the part's name: checks depend on it.
+    const rule = (projectConfig?.materials?.overrides || []).find((r) => {
+      try { return new RegExp(r.pattern, r.flags || 'i').test(name); } catch { return false; }
+    });
+    const materialGiven = rule?.material || mMeta?.material || printMeta?.material ? matResolved.material : null;
+    const densityGCm3 = matResolved.densityGCm3 ?? null;
+    const process = matResolved.process ?? projectConfig?.dfm?.defaultProcess ?? 'fdm';
     const order = mMeta?.order ?? aMeta?.order ?? 100000;
     const printable = mMeta?.printable ?? (printableSet.has(stem) || aMeta?.materialCode === 'P');
     const source = mMeta?.source || sourceHints.get(name) || sourceHints.get(stem) || null;
@@ -715,6 +922,13 @@ async function scanModel(modelEntry) {
     const repoRelPath = gitEntry ? gitEntry.repoRelPath : (
       gitInfo.repoRoot ? path.relative(gitInfo.repoRoot, f.absPath).split(path.sep).join('/') : null
     );
+    const stepMeta = sMeta ? {
+      volumeMm3: sMeta.volumeMm3 ?? null,
+      comMm: sMeta.comMm ?? null,
+      inertiaUnitDensity: sMeta.inertiaUnitDensity ?? null,
+      cylinders: Array.isArray(sMeta.cylinders) ? sMeta.cylinders : [],
+      watertight: sMeta.watertight ?? null,
+    } : null;
 
     parts.push({
       id: f.relPath,
@@ -726,17 +940,22 @@ async function scanModel(modelEntry) {
       groupIndex: aMeta?.groupIndex ?? 999,
       color,
       material,
+      materialGiven,
+      densityGCm3,
+      process,
       materialCode: aMeta?.materialCode || null,
       printable,
       source,
       size: info.size,
       mtimeMs: info.mtimeMs,
       hash: info.hash,
+      fullHash: info.fullHash,
       triCount: info.triCount,
       gitStatus,
       canGitDiff: gitInfo.isGitRepo && gitStatus === 'modified',
       repoRelPath,
       order,
+      ...(stepMeta ? { stepMeta } : {}),
     });
   }
 
@@ -761,7 +980,7 @@ async function scanModel(modelEntry) {
 
   const partsById = new Map(parts.map(p => [p.id, p]));
   const groups = Array.from(groupMap.values());
-  const kinematics = await readKinematics(modelEntry, OPTS.root, {
+  const kinematics = await readKinematics(modelEntry, root, {
     groupNames: groups.map(g => g.name),
   });
   const revision = (modelSnapshots.get(modelEntry.id)?.revision || 0) + 1;
@@ -778,11 +997,12 @@ async function scanModel(modelEntry) {
     scannedAt: Date.now(),
     parts,
     partsById,
+    unreadable,
     bom,
     kinematics,
     groups,
   };
-  modelSnapshots.set(modelEntry.id, snapshot);
+  if (isMain) modelSnapshots.set(modelEntry.id, snapshot);
   return snapshot;
 }
 
@@ -798,7 +1018,101 @@ function broadcastAll(eventName, payload) {
 const buildRunner = createBuildRunner({
   root: OPTS.root,
   host: OPTS.host,
+  projectConfig: rootProjectConfig,
   onChange: (status) => broadcastAll('build_status', status),
+});
+
+// ---------- design review: joint cards, checks, trials, flat patterns, build123d parts ----------
+
+const b123d = createB123dService({
+  root: OPTS.root,
+  config: () => loadProjectConfig(OPTS.root),
+});
+const sheets = createSheetService({ shopRoot: OPTS.root, getPython: () => b123d.env(), warningsBlock: () => loadProjectConfig(OPTS.root).sheet.warningsBlock });
+
+const designService = createDesignService({
+  root: OPTS.root,
+  sheets,
+  config: () => loadProjectConfig(OPTS.root),
+  ignoredDirs: () => getSkipDirs(loadProjectConfig(OPTS.root)),
+  densityOf: (part, material) => resolvePartMaterial(part.name, { material }, null, loadProjectConfig(OPTS.root)).densityGCm3,
+  // `steps` picks the STEP models, which may need a slow conversion, or all others.
+  async scan(dir, { steps }) {
+    const entries = (await discoverModels(dir)).filter((e) => (e.kind === 'step') === steps);
+    const out = [];
+    for (const entry of entries) {
+      try {
+        out.push({ id: entry.id, label: entry.label, kind: entry.kind, path: entry.path, snap: await scanModel(entry, { root: dir }) });
+      } catch (err) {
+        console.error(`[viewer] ${entry.label} could not be scanned:`, err.message);
+      }
+    }
+    return out;
+  },
+  modelLabels: async (dir) => (await discoverModels(dir)).map((e) => e.label),
+  async robotOf(dir, model) {
+    const modelDir = model.kind === 'dir' ? model.path : path.dirname(model.path);
+    const ctx = { snap: model.snap, modelDir, projectConfig: loadProjectConfig(OPTS.root, path.join(OPTS.root, path.relative(dir, modelDir))) };
+    const robot = await loadRobotForContext(ctx, dir);
+    return { robot, error: ctx.robotError };
+  },
+  buildScript: (dir, script) => b123d.runScript(dir, script),
+  /** The project's own build command, run in a trial's folder with the main project's settings. */
+  async runBuild(dir) {
+    const runner = createBuildRunner({ root: dir, host: OPTS.host, projectConfig: loadProjectConfig(OPTS.root) });
+    try {
+      await runner.ready;
+      const started = runner.startBuild({ mode: 'fast' });
+      if (!started.ok) return { ok: false, output: started.error };
+      let status = runner.getStatus();
+      while (status.running) {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        status = runner.getStatus();
+      }
+      return { ok: status.last.ok === true, output: status.tail.join('\n') };
+    } finally {
+      runner.dispose();
+    }
+  },
+});
+
+/** The part of an open model as the sheet service wants it, or null. */
+async function sheetPartOf(modelId, partId) {
+  const ctx = await getModelContext(modelId);
+  const part = ctx?.snap.parts.find((p) => p.id === partId) ?? ctx?.snap.parts.find((p) => p.name === partId);
+  return part ? toSheetPart(ctx, part) : null;
+}
+
+const toSheetPart = (ctx, part) => ({
+  name: part.name,
+  material: part.materialGiven,
+  meshFile: ctx.entry.kind === 'step' ? null : part.absPath,
+  stepFile: ctx.entry.kind === 'step' ? ctx.entry.path : null,
+});
+
+/** What the shop rules say about each made part, for gate G6: [{ part, payload }]. */
+async function sheetVerdicts(ctx) {
+  const out = [];
+  for (const part of ctx.snap.parts) {
+    if (!normalizeDfmProcess(part.process)) continue; // bought parts, boards and cables
+    try {
+      out.push({ part, payload: (await sheets.find(OPTS.root, toSheetPart(ctx, part))).payload });
+    } catch (err) {
+      out.push({ part, payload: { sheet: null, status: 'skipped', findings: [], reason: err.message } });
+    }
+  }
+  return out;
+}
+
+const handleDesignRequest = createDesignRoutes({
+  root: OPTS.root,
+  service: designService,
+  sheets,
+  b123d,
+  partOf: sheetPartOf,
+  sendJson,
+  readBodyJson,
+  onChange: () => broadcastAll('design_changed', {}),
 });
 
 async function syncVerifyToClients(modelEntry) {
@@ -971,6 +1285,7 @@ function ensureModelWatcher(modelEntry, baseDir) {
   let kinTimer = null;
   let insertionTimer = null;
   let printabilityTimer = null;
+  let roboticsTimer = null;
   let idleTimer = null;
   let pendingRetry = 0;
   let disposed = false;
@@ -1042,6 +1357,15 @@ function ensureModelWatcher(modelEntry, baseDir) {
     }, delay);
   };
 
+  // The Robot panel reads these files on their own: tell it to read them again.
+  const scheduleRobotics = (filename) => {
+    if (!/(^|[\\/])(robot\.kinematics|cad-ide|harnesses|ecad)\.json$|\.(urdf|kicad_pcb)$/i.test(filename)) return;
+    clearTimeout(roboticsTimer);
+    roboticsTimer = setTimeout(() => {
+      if (!disposed) broadcastAll('robotics_changed', { modelId: modelEntry.id });
+    }, 300);
+  };
+
   const attachTestsWatcher = (dir) => {
     if (disposed || !dir || watchedTestsDirs.has(dir) || !fs.existsSync(dir)) return;
     try {
@@ -1108,19 +1432,49 @@ function ensureModelWatcher(modelEntry, baseDir) {
   };
 
   // Watch target mesh directory
+  let fsWatchHealthy = false;
+  let timer = null;
+  let currentPollMs = 0;
+
+  const setPollInterval = (healthy) => {
+    const desiredMs = healthy ? SAFETY_POLL_MS : FALLBACK_POLL_MS;
+    if (timer && currentPollMs === desiredMs) return;
+    if (timer) clearInterval(timer);
+    currentPollMs = desiredMs;
+    timer = setInterval(async () => {
+      if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
+      try {
+        await triggerModelRescan(modelEntry, 'poll');
+      } catch {}
+    }, desiredMs);
+    timer.unref?.();
+    record.timer = timer;
+  };
+
   try {
     const w1 = fs.watch(baseDir, { recursive: true }, (eventType, filename) => {
       if (disposed || !filename) return;
       if (filename.startsWith('.')) return;
+      scheduleRobotics(filename);
       scheduleScan('fs', 180);
     });
-    registerWatcher(w1);
+    fsWatchHealthy = true;
+    registerWatcher(w1, () => {
+      fsWatchHealthy = false;
+      setPollInterval(false);
+    });
   } catch (err) {
     // Fallback if recursive watch unsupported
     try {
       const w1 = fs.watch(baseDir, () => { if (!disposed) scheduleScan('fs', 180); });
-      registerWatcher(w1);
-    } catch {}
+      fsWatchHealthy = true;
+      registerWatcher(w1, () => {
+        fsWatchHealthy = false;
+        setPollInterval(false);
+      });
+    } catch {
+      fsWatchHealthy = false;
+    }
   }
 
   // Watch parent directory for metadata updates (parts.txt, assemble.tcl, manifest.json, .py source hints)
@@ -1142,7 +1496,8 @@ function ensureModelWatcher(modelEntry, baseDir) {
           scheduleKinematics(220);
           return;
         }
-        if (/^(parts\.txt|assemble\.tcl|manifest\.json|BOM_hardware\.(csv|json))$/i.test(filename) || /\.(py|scad)$/i.test(filename)) {
+        scheduleRobotics(filename);
+        if (/^(parts\.txt|assemble\.tcl|manifest\.json|BOM_hardware\.(csv|json)|BOM\.json|robot\.kinematics\.json|cad-ide\.json|harnesses\.json|ecad\.json)$/i.test(filename) || /\.(py|scad)$/i.test(filename)) {
           scheduleScan('meta', 250);
         }
       });
@@ -1162,23 +1517,16 @@ function ensureModelWatcher(modelEntry, baseDir) {
     attachRefWatcher(path.join(parentDir, 'ref'));
   }
 
-  // Watch .git/HEAD & index or poll lightly every 3s for git status / atomic rename catches
-  const timer = setInterval(async () => {
-    if (disposed || !hasSseClientsForModel(modelEntry.id)) return;
-    try {
-      await triggerModelRescan(modelEntry, 'poll');
-    } catch {}
-  }, 3000);
-
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    clearInterval(timer);
+    if (timer) clearInterval(timer);
     clearTimeout(debounceTimer);
     clearTimeout(verifyTimer);
     clearTimeout(kinTimer);
     clearTimeout(insertionTimer);
     clearTimeout(printabilityTimer);
+    clearTimeout(roboticsTimer);
     clearTimeout(idleTimer);
     for (const w of watchers) {
       try { w.close(); } catch {}
@@ -1210,7 +1558,8 @@ function ensureModelWatcher(modelEntry, baseDir) {
     idleTimer.unref?.();
   };
 
-  const record = { watchers, timer, dispose, scheduleIdleCleanup, cancelIdleCleanup };
+  const record = { watchers, timer: null, dispose, scheduleIdleCleanup, cancelIdleCleanup };
+  setPollInterval(fsWatchHealthy);
   modelWatchers.set(modelEntry.id, record);
   if (!hasSseClientsForModel(modelEntry.id)) {
     scheduleIdleCleanup(Math.max(WATCHER_IDLE_MS, 15000));
@@ -1234,6 +1583,9 @@ const MIME = {
   '.gltf': 'model/gltf+json',
   '.ply': 'application/octet-stream',
   '.3mf': 'application/vnd.ms-package.3dmanufacturing-3dmodel+xml',
+  '.step': 'application/step',
+  '.stp': 'application/step',
+  '.xml': 'application/xml; charset=utf-8',
 };
 
 function sendJson(res, status, obj) {
@@ -1568,10 +1920,27 @@ async function saveSketchFiles(body) {
   return out;
 }
 
+function requestHostname(req) {
+  try { return new URL(`http://${req.headers.host || ''}`).hostname; } catch { return ''; }
+}
+
+// DNS rebinding makes a foreign page same-origin with this server, so even reads must be refused
+// when they arrive under a name that is not ours. The attack needs a DNS name: a literal IP address
+// (used to reach a server started with --host 0.0.0.0) cannot be rebound.
+function rejectForeignHost(req, res) {
+  const hostname = requestHostname(req);
+  const ours = TRUSTED_HOSTNAMES.has(hostname)
+    || hostname === String(OPTS.host || '').toLowerCase()
+    || hostname === os.hostname().toLowerCase()
+    || net.isIP(hostname.replace(/^\[|\]$/g, '')) !== 0;
+  if (ours) return false;
+  sendJson(res, 403, { error: 'Rejected: unknown Host. Open the viewer by IP address, localhost, this computer\'s name, or the name given to --host' });
+  return true;
+}
+
 function rejectUntrustedMutation(req, res) {
   const hostHeader = String(req.headers.host || '');
-  let hostname = '';
-  try { hostname = new URL(`http://${hostHeader}`).hostname; } catch {}
+  const hostname = requestHostname(req);
   const hostOk = TRUSTED_HOSTNAMES.has(hostname) || (OPTS.host && hostname === OPTS.host);
   const origin = req.headers.origin;
   let originOk = true;
@@ -1585,12 +1954,274 @@ function rejectUntrustedMutation(req, res) {
   return true;
 }
 
+// A page that is still open while this address starts to serve another project must not write there, so
+// each request of the page that is no read says which project it is for. These may leave it out, because
+// the MCP server or a documented script calls them, and those are started for one address, not for a page.
+const WRITES_WITHOUT_PROJECT = [
+  '/api/build', '/api/build/cancel', '/api/sketches', '/api/capture', '/api/verify/run', '/api/gates/run', '/api/import/studio-robot',
+  '/api/robot-kinematics/evaluate', '/api/robot-kinematics/ik', '/api/sheet/unfold', '/api/build123d/parts',
+  '/api/design/cards', '/api/design/trials', '/api/design/trials/score', '/api/design/reviews/packet', '/api/design/findings', '/api/design/findings/propose-check',
+];
+
+function rejectOtherProject(req, res, pathname) {
+  const asked = req.headers['x-cad-ide-project'];
+  if (asked === PROJECT_ID) return false;
+  if (asked === undefined && (WRITES_WITHOUT_PROJECT.includes(pathname) || (req.method === 'PATCH' && /^\/api\/requests\/[^/]+$/.test(pathname)))) return false;
+  sendJson(res, 409, {
+    error: asked === undefined ? 'The request does not say which project it is for (X-Cad-Ide-Project). Reload the page' : 'This address serves another project now. Nothing was saved. Reload the page',
+    code: 'OTHER_PROJECT',
+    project: PROJECT_ID,
+  });
+  return true;
+}
+
+function normalizeDfmProcess(proc) {
+  const p = String(proc || 'fdm').trim().toLowerCase();
+  if (p === 'fdm' || p === 'cnc' || p === 'sheet') return p;
+  if (p === 'sheet_metal' || p === 'waterjet' || p === 'laser') return 'sheet';
+  if (p === 'turned') return 'cnc';
+  if (p === 'cots' || p === 'pcb' || p === 'harness' || p === 'purchased') return null;
+  return 'fdm';
+}
+
+function serializeMat4Map(mapObj) {
+  const out = {};
+  for (const [k, v] of Object.entries(mapObj || {})) {
+    out[k] = v && typeof v === 'object'
+      ? (ArrayBuffer.isView(v) ? Array.from(v) : { ...v, ...(v.matrix ? { matrix: Array.from(v.matrix) } : {}) })
+      : v;
+  }
+  return out;
+}
+
+function serializeFk(fk) {
+  if (!fk) return null;
+  return {
+    roots: fk.roots,
+    jointValues: fk.jointValues,
+    partToLink: fk.partToLink,
+    links: serializeMat4Map(fk.links),
+    joints: serializeMat4Map(fk.joints),
+    endEffectors: serializeMat4Map(fk.endEffectors),
+  };
+}
+
+async function getModelContext(modelId, { rescan = false } = {}) {
+  const entry = await resolveModelById(modelId);
+  if (!entry) return null;
+  let snap = rescan ? null : modelSnapshots.get(entry.id);
+  if (!snap) snap = await scanModel(entry);
+  const modelDir = entry.kind === 'dir' ? entry.path : (snap.baseDir || path.dirname(entry.path));
+  const projectConfig = loadProjectConfig(OPTS.root, modelDir);
+  return { entry, snap, modelDir, projectConfig };
+}
+
+async function loadRobotForContext(ctx, root = OPTS.root) {
+  const filenames = ctx.projectConfig?.kinematics?.file
+    ? [ctx.projectConfig.kinematics.file, 'robot.kinematics.json', 'kinematics.json']
+    : undefined;
+  // A robot file that cannot be read must not look like a model without a robot.
+  ctx.robotError = null;
+  const options = {
+    filenames,
+    actuatorCatalog: ctx.projectConfig?.kinematics?.actuatorCatalog,
+    onError: (message) => { ctx.robotError ??= `Unreadable robot file ${message}`; },
+  };
+  let robot = await readRobotKinematics(ctx.modelDir, root, options);
+  if (!robot && ctx.snap?.baseDir && path.resolve(ctx.snap.baseDir) !== path.resolve(ctx.modelDir)) {
+    robot = await readRobotKinematics(ctx.snap.baseDir, root, options);
+  }
+  if (robot) ctx.robotError = null;
+  return robot;
+}
+
+// robot-tree `parts` may hold part names; exported meshes must name real files.
+function meshFileLookup(snap) {
+  const fileByName = new Map((snap?.parts || []).map((p) => [p.name, p.file]));
+  return (part) => fileByName.get(part);
+}
+
+// Everything the gate verdicts depend on, so that a change to any of it makes them stale.
+async function gateSources(ctx, robot) {
+  let gitHead = 'unknown';
+  if (ctx.snap.isGitRepo && ctx.snap.repoRoot) {
+    try {
+      const { stdout } = await readGit(ctx.snap.repoRoot, ['rev-parse', '--short', 'HEAD']);
+      if (stdout.trim()) gitHead = stdout.trim();
+    } catch {}
+  }
+  const sources = ctx.snap.parts.map((p) => ({ path: p.file, hash: p.hash, mtimeMs: p.mtimeMs }));
+  const harness = await readHarnessSpec(ctx.modelDir, OPTS.root, { harnessFile: ctx.projectConfig?.harnesses?.file });
+  const ecad = await readEcadSpec(ctx.modelDir, OPTS.root, { ecadFile: ctx.projectConfig?.ecad?.file })
+    .catch((err) => ({ error: err?.message || 'unreadable ECAD file' }));
+  const { configPath, ...config } = ctx.projectConfig || {};
+  for (const [name, content] of Object.entries({
+    robot: robot?.revision ?? ctx.robotError,
+    harness: harness.revision,
+    ecad,
+    bom: ctx.snap.bom?.revision,
+    stepMeta: ctx.snap.parts.map((p) => p.stepMeta || null),
+    sheets: (await sheetVerdicts(ctx)).map(({ part, payload }) => [part.file, payload.status, payload.reason, payload.findings]),
+    config,
+  })) {
+    sources.push({ path: `#${name}`, hash: crypto.createHash('sha1').update(JSON.stringify(content ?? null)).digest('hex') });
+  }
+  return { gitHead, sources, harness, ecad };
+}
+
+async function loadStlVerifyParts(snap, robot = null) {
+  const partToLink = robot ? computeForwardKinematics(robot, {}).partToLink : {};
+  const verifyParts = [];
+  for (const part of snap?.parts || []) {
+    if (part.format !== 'stl') continue;
+    try {
+      const buf = await fsp.readFile(part.absPath);
+      const parsed = parseGeomStlTriangles(buf);
+      if (!parsed.triangles || parsed.count === 0) continue;
+      const bvh = buildTriangleBvh(parsed.triangles);
+      const link = partToLink[part.name] || partToLink[part.id] || partToLink[part.file] || null;
+      verifyParts.push({
+        name: part.name,
+        id: part.id,
+        link,
+        group: part.group,
+        process: part.process,
+        triangles: parsed.triangles,
+        bvh,
+        stepMeta: part.stepMeta || null,
+      });
+    } catch {}
+  }
+  return verifyParts;
+}
+
+const nameList = (names, max = 8) => names.slice(0, max).join(', ') + (names.length > max ? ` and ${names.length - max} more` : '');
+
+// What the robot file or the requested poses get wrong. A pose for a joint that does not exist moves nothing.
+function robotInputErrors(robot, poses = []) {
+  if (!robot) return [];
+  const known = new Set(robot.joints.flatMap((j) => [j.id, j.name]));
+  const unknown = [...new Set(poses.flatMap((p) => Object.keys(p || {})))].filter((name) => !known.has(name));
+  return [
+    ...(robot.inputErrors || []),
+    ...(unknown.length > 0 ? [`The poses name joint(s) that the robot does not have: ${nameList(unknown)}`] : []),
+  ];
+}
+
+// Parts that the robot file lists and the model does not have: they would be left out of a sweep.
+function missingLinkParts(robot, snap) {
+  const known = new Set(snap.parts.flatMap((p) => [p.name, p.id, p.file]));
+  return (robot?.links || []).flatMap((l) => (l.parts || []).filter((p) => !known.has(p)).map((p) => `${p} (link ${l.id})`));
+}
+
+function extractMechanicalBoresFromSnapshot(snap) {
+  const boresByPart = {};
+  for (const part of snap?.parts || []) {
+    if (String(part?.process || '').toLowerCase() === 'pcb') continue; // the board's own holes always match
+    const cyls = part?.stepMeta?.cylinders;
+    if (!Array.isArray(cyls) || cyls.length === 0) continue;
+    const internal = cyls
+      .filter((c) => c && c.isInternal !== false && Array.isArray(c.center) && c.center.length >= 2)
+      .map((c, idx) => ({
+        id: `${part.name}_bore_${idx}`,
+        xyzMm: [c.center[0], c.center[1], c.center[2] ?? 0],
+        xMm: c.center[0],
+        yMm: c.center[1],
+        zMm: c.center[2] ?? 0,
+        diameterMm: c.diameterMm ?? null,
+        depthMm: c.depthMm ?? null,
+        axis: c.axis ?? null,
+      }));
+    if (internal.length > 0) boresByPart[part.name] = internal;
+  }
+  return boresByPart;
+}
+
+function verifyEcadForContext(ctx, ecad, verifyParts) {
+  const spec = ecad.format === 'kicad_pcb'
+    ? kicadSpecToBoard(ecad.spec, ecad.fileName, ctx.projectConfig?.ecad)
+    : ecad.spec;
+  // Bores come from STEP geometry; a plain STL model has none that could be compared.
+  const boresKnown = ctx.snap.parts.some((p) => p.process !== 'pcb' && Array.isArray(p.stepMeta?.cylinders));
+  const keepoutCheck = verifyParts.length > 0 ? makeKeepoutCheck(verifyParts) : null;
+  return verifyEcadMcad(spec, extractMechanicalBoresFromSnapshot(ctx.snap), keepoutCheck, { boresKnown });
+}
+
+// A cable ends in connectors and squeezes against the parts it is tied to: leave its last 10 mm out
+// and fail only when it runs more than 0.5 mm into a part.
+const CABLE_OPTIONS = { endFreeMm: 10, penetrationTolMm: 0.5 };
+function evaluateHarnessClearance(harness, robot, pose, verifyParts) {
+  const fkFn = robot ? (r, p) => computeForwardKinematics(r, p).links : null;
+  const obstacles = poseParts(verifyParts, robot ? computeMeshTransforms(robot, pose) : null);
+  return evaluateHarnesses(harness, robot, fkFn, pose, obstacles, CABLE_OPTIONS);
+}
+
+async function findStepSourceForModel(entry, snap, requestedIds = []) {
+  if (entry.kind === 'step' && fs.existsSync(entry.path)) {
+    return entry.path;
+  }
+  const manifest = snap?.baseDir ? await loadManifestMeta(snap.baseDir) : null;
+  if (typeof manifest?.sourceStep === 'string' && STEP_EXTS.has(path.extname(manifest.sourceStep).toLowerCase())) {
+    // manifest.json comes from the project: only serve a STEP file that is inside the workspace or model folder.
+    try {
+      const real = await fsp.realpath(path.resolve(snap.baseDir, manifest.sourceStep));
+      for (const dir of [OPTS.root, snap.baseDir]) {
+        const rel = path.relative(await fsp.realpath(dir), real);
+        if (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)) return real;
+      }
+    } catch {}
+  }
+  const searchDirs = [];
+  if (snap?.baseDir) {
+    searchDirs.push(snap.baseDir);
+    const parent = path.dirname(snap.baseDir);
+    if (parent && parent !== snap.baseDir) searchDirs.push(parent);
+  }
+  const nameHints = new Set();
+  for (const id of requestedIds) {
+    const p = snap?.partsById?.get(id);
+    if (p?.name) nameHints.add(p.name.toLowerCase());
+  }
+  for (const dir of searchDirs) {
+    let entries;
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    const stepFiles = entries
+      .filter((e) => e.isFile() && STEP_EXTS.has(path.extname(e.name).toLowerCase()))
+      .map((e) => e.name)
+      .sort();
+    if (stepFiles.length === 0) continue;
+    if (nameHints.size > 0) {
+      const hit = stepFiles.find((f) => nameHints.has(path.basename(f, path.extname(f)).toLowerCase()));
+      if (hit) return path.join(dir, hit);
+    }
+    return path.join(dir, stepFiles[0]);
+  }
+  return null;
+}
+
+function decodeRouteId(raw) {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+function handleQueueError(res, err) {
+  if (err?.code === 'NOT_FOUND') {
+    sendJson(res, 404, { error: err.message });
+    return;
+  }
+  sendJson(res, 400, { error: err?.message || 'Bad request' });
+}
+
 const server = http.createServer(async (req, res) => {
   try {
+    if (rejectForeignHost(req, res)) return;
     const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const pathname = url.pathname;
 
-    if (req.method !== 'GET' && req.method !== 'HEAD' && pathname.startsWith('/api/') && rejectUntrustedMutation(req, res)) return;
+    if (req.method !== 'GET' && req.method !== 'HEAD' && pathname.startsWith('/api/') && (rejectUntrustedMutation(req, res) || rejectOtherProject(req, res, pathname))) return;
 
     // 1. Health endpoint for detached daemon manager & monitoring
     if (pathname === '/api/health' && req.method === 'GET') {
@@ -1600,12 +2231,19 @@ const server = http.createServer(async (req, res) => {
         version: '1.0.0',
         pid: process.pid,
         host: OPTS.host,
-        port: OPTS.port,
+        port: server.address()?.port ?? OPTS.port,
         root: OPTS.root,
         uptimeSec: Math.round(process.uptime()),
         clients: sseClients.size,
         watchers: modelWatchers.size,
       });
+      return;
+    }
+
+    // 1a. Serve pure-JS kinematics math module safely (read-only static JS)
+    if (pathname === '/lib/robot-kinematics.mjs' && (req.method === 'GET' || req.method === 'HEAD')) {
+      const libFile = path.resolve(__dirname, 'lib', 'robot-kinematics.mjs');
+      await serveStaticFile(res, libFile, 'no-cache');
       return;
     }
 
@@ -1620,11 +2258,15 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // 1c. API: joint cards, checks, trials, reviews, flat patterns and build123d parts
+    if (await handleDesignRequest(req, res, url)) return;
+
     // 2. API: list discovered models
     if (pathname === '/api/models' && req.method === 'GET') {
       const models = await discoverModels(OPTS.root);
       sendJson(res, 200, {
         root: OPTS.root,
+        project: PROJECT_ID,
         defaultModelId: models[0]?.id || null,
         models,
       });
@@ -1682,7 +2324,168 @@ const server = http.createServer(async (req, res) => {
       catch (err) { sendJson(res, 413, { error: err.message }); return; }
       if (!body || typeof body.json !== 'object' || body.json === null) { sendJson(res, 400, { error: 'json sketch payload required' }); return; }
       const result = await saveSketchFiles(body);
+      broadcastAll('sketches_changed', { sketch: result, timestamp: Date.now() });
       sendJson(res, 200, result);
+      return;
+    }
+
+    if (pathname === '/api/sketches' && req.method === 'GET') {
+      const sketches = await listSketches(OPTS.root);
+      sendJson(res, 200, { sketches });
+      return;
+    }
+
+    const sketchIdMatch = pathname.match(/^\/api\/sketches\/([^/]+)$/);
+    if (sketchIdMatch && req.method === 'GET') {
+      const id = decodeRouteId(sketchIdMatch[1]);
+      if (!id) { sendJson(res, 400, { error: 'Invalid sketch id' }); return; }
+      try {
+        const sketch = await readSketch(OPTS.root, id);
+        sendJson(res, 200, sketch);
+      } catch (err) {
+        handleQueueError(res, err);
+      }
+      return;
+    }
+
+    // 3b. API: project config
+    if (pathname === '/api/config' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      let modelDir = null;
+      if (modelId) {
+        const entry = await resolveModelById(modelId);
+        if (!entry) { sendJson(res, 404, { error: 'Model not found' }); return; }
+        modelDir = entry.kind === 'dir' ? entry.path : path.dirname(entry.path);
+      } else {
+        const entry = await resolveModelById('');
+        if (entry) modelDir = entry.kind === 'dir' ? entry.path : path.dirname(entry.path);
+      }
+      const config = loadProjectConfig(OPTS.root, modelDir);
+      // Build variables can hold tokens, and nothing outside the build runner needs their values.
+      const env = Object.fromEntries(Object.keys(config.build?.env || {}).map((k) => [k, '(hidden)']));
+      sendJson(res, 200, { ...config, build: { ...config.build, env } });
+      return;
+    }
+
+    // 3c. API: agent request queue CRUD
+    if (pathname === '/api/requests' && req.method === 'GET') {
+      const filter = {};
+      const status = url.searchParams.get('status');
+      const kind = url.searchParams.get('kind');
+      if (status) filter.status = status;
+      if (kind) filter.kind = kind;
+      const requests = await listRequests(OPTS.root, filter);
+      sendJson(res, 200, { requests });
+      return;
+    }
+
+    if (pathname === '/api/requests' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      try {
+        const request = await createRequest(OPTS.root, body);
+        broadcastAll('requests_changed', { action: 'created', request, timestamp: Date.now() });
+        sendJson(res, 201, { request });
+      } catch (err) {
+        handleQueueError(res, err);
+      }
+      return;
+    }
+
+    const requestIdMatch = pathname.match(/^\/api\/requests\/([^/]+)$/);
+    if (requestIdMatch && req.method === 'PATCH') {
+      const id = decodeRouteId(requestIdMatch[1]);
+      if (!id) { sendJson(res, 400, { error: 'Invalid request id' }); return; }
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      try {
+        const request = await updateRequestStatus(OPTS.root, id, body?.status, body || {});
+        broadcastAll('requests_changed', { action: 'updated', request, timestamp: Date.now() });
+        sendJson(res, 200, { request });
+      } catch (err) {
+        handleQueueError(res, err);
+      }
+      return;
+    }
+
+    if (requestIdMatch && req.method === 'DELETE') {
+      const id = decodeRouteId(requestIdMatch[1]);
+      if (!id) { sendJson(res, 400, { error: 'Invalid request id' }); return; }
+      try {
+        const result = await deleteRequest(OPTS.root, id);
+        broadcastAll('requests_changed', { action: 'deleted', id, timestamp: Date.now() });
+        sendJson(res, 200, result);
+      } catch (err) {
+        handleQueueError(res, err);
+      }
+      return;
+    }
+
+    // 3d. API: viewport captures
+    if (pathname === '/api/captures' && req.method === 'GET') {
+      const captures = await listCaptures(OPTS.root);
+      sendJson(res, 200, { captures });
+      return;
+    }
+
+    if (pathname === '/api/capture' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req, 64 * 1024 * 1024); }
+      catch (err) { sendJson(res, 413, { error: err.message }); return; }
+
+      if (body?.requestBrowser === true) {
+        if (sseClients.size === 0) {
+          sendJson(res, 409, { error: 'No connected browser tabs available for capture' });
+          return;
+        }
+        const requestId = crypto.randomUUID();
+        broadcastAll('capture_requested', {
+          requestId,
+          model: body.model || null,
+          view: body.view || null,
+          name: body.name || null,
+          timestamp: Date.now(),
+        });
+        try {
+          const captured = await new Promise((resolve, reject) => {
+            const waiter = {
+              requestId,
+              resolve,
+              reject,
+              timer: setTimeout(() => {
+                pendingCaptureWaiters.delete(waiter);
+                reject(Object.assign(new Error('Timed out waiting for browser viewport capture'), { status: 504 }));
+              }, 5000),
+            };
+            waiter.timer.unref?.();
+            pendingCaptureWaiters.add(waiter);
+          });
+          sendJson(res, 201, { capture: captured, requestId });
+        } catch (err) {
+          sendJson(res, err.status || 504, { error: err.message });
+        }
+        return;
+      }
+
+      try {
+        const pngBase64 = typeof body?.pngBase64 === 'string'
+          ? body.pngBase64
+          : (typeof body?.png === 'string' ? body.png : '');
+        const capture = await saveCapture(OPTS.root, { ...body, pngBase64 });
+        broadcastAll('captures_changed', { capture, timestamp: Date.now() });
+        for (const waiter of Array.from(pendingCaptureWaiters)) {
+          if (!body?.requestId || waiter.requestId === body.requestId) {
+            clearTimeout(waiter.timer);
+            pendingCaptureWaiters.delete(waiter);
+            waiter.resolve(capture);
+          }
+        }
+        sendJson(res, 201, { capture });
+      } catch (err) {
+        handleQueueError(res, err);
+      }
       return;
     }
 
@@ -1690,10 +2493,11 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/model' && req.method === 'GET') {
       const modelId = url.searchParams.get('id') || '';
       const entry = await resolveModelById(modelId);
-      if (!entry) { sendJson(res, 404, { error: 'No CAD models found in workspace' }); return; }
+      if (!entry) { sendJson(res, 404, { error: 'No CAD models found in workspace', project: PROJECT_ID }); return; }
       const snap = await scanModel(entry);
       ensureModelWatcher(entry, snap.baseDir);
       sendJson(res, 200, {
+        project: PROJECT_ID,
         modelId: snap.modelId,
         label: snap.label,
         path: snap.path,
@@ -1732,6 +2536,709 @@ const server = http.createServer(async (req, res) => {
       });
       snap.kinematics = kinematics;
       sendJson(res, 200, kinematics);
+      return;
+    }
+
+    // 4c2. API: robot-tree kinematics (falls back to legacy readKinematics)
+    if (pathname === '/api/robot-kinematics' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const robot = await loadRobotForContext(ctx);
+      if (robot) {
+        sendJson(res, 200, robot);
+        return;
+      }
+      const legacy = await readKinematics(ctx.entry, OPTS.root, {
+        groupNames: ctx.snap.groups.map(g => g.name),
+      });
+      ctx.snap.kinematics = legacy;
+      sendJson(res, 200, legacy);
+      return;
+    }
+
+    if (pathname === '/api/robot-kinematics/evaluate' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      const modelId = body?.model || body?.modelId || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const robot = await loadRobotForContext(ctx);
+      if (!robot) { sendJson(res, 404, { error: 'No robot kinematics found for model' }); return; }
+      try {
+        const pose = body?.pose && typeof body.pose === 'object' ? body.pose : {};
+        const payloads = body?.payloads && typeof body.payloads === 'object' ? body.payloads : undefined;
+        const fk = serializeFk(computeForwardKinematics(robot, pose));
+        const stability = computeCenterOfMassAndStability(robot, pose, payloads);
+        const torques = computeGravityTorques(robot, pose, { payloads });
+        sendJson(res, 200, { fk, stability, torques });
+      } catch (err) {
+        sendJson(res, 400, { error: err?.message || 'Failed to evaluate robot kinematics' });
+      }
+      return;
+    }
+
+    if (pathname === '/api/robot-kinematics/ik' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      const modelId = body?.model || body?.modelId || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const robot = await loadRobotForContext(ctx);
+      if (!robot) { sendJson(res, 404, { error: 'No robot kinematics found for model' }); return; }
+      if (!body?.targetLink || !Array.isArray(body?.targetPosMm) || body.targetPosMm.length < 3) {
+        sendJson(res, 400, { error: 'targetLink and targetPosMm [x,y,z] are required' });
+        return;
+      }
+      try {
+        const pose = body?.pose && typeof body.pose === 'object' ? body.pose : {};
+        const result = solveIK(robot, pose, {
+          targetLink: body.targetLink,
+          targetPosMm: body.targetPosMm,
+          targetRpyRad: Array.isArray(body.targetRpyRad) ? body.targetRpyRad : null,
+        });
+        sendJson(res, 200, result);
+      } catch (err) {
+        sendJson(res, 400, { error: err?.message || 'IK solve failed' });
+      }
+      return;
+    }
+
+    // 4c3. API: simulator & studio robot.json exports / imports
+    if (pathname === '/api/export/urdf' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const robot = await loadRobotForContext(ctx);
+      if (!robot) { sendJson(res, 404, { error: 'No robot kinematics found for model' }); return; }
+      const xml = exportUrdf(robot, { meshFile: meshFileLookup(ctx.snap) });
+      const safeName = String(robot.name || 'robot').replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.writeHead(200, {
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${safeName}.urdf"`,
+        'Cache-Control': 'no-store',
+      });
+      res.end(xml);
+      return;
+    }
+
+    if (pathname === '/api/export/mjcf' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const robot = await loadRobotForContext(ctx);
+      if (!robot) { sendJson(res, 404, { error: 'No robot kinematics found for model' }); return; }
+      const xml = exportMjcf(robot, { meshFile: meshFileLookup(ctx.snap) });
+      const safeName = String(robot.name || 'robot').replace(/[^a-zA-Z0-9._-]/g, '_');
+      res.writeHead(200, {
+        'Content-Type': 'application/xml; charset=utf-8',
+        'Content-Disposition': `attachment; filename="${safeName}.xml"`,
+        'Cache-Control': 'no-store',
+      });
+      res.end(xml);
+      return;
+    }
+
+    if (pathname === '/api/export/studio-robot' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const robot = await loadRobotForContext(ctx);
+      if (!robot) { sendJson(res, 404, { error: 'No robot kinematics found for model' }); return; }
+      try {
+        const exported = exportStudioRobot(robot);
+        sendJson(res, 200, exported);
+      } catch (err) {
+        sendJson(res, 400, { error: err?.message || 'studio robot.json export failed', errors: err?.errors || [] });
+      }
+      return;
+    }
+
+    if (pathname === '/api/import/studio-robot' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      if (!body || typeof body.data !== 'object' || body.data === null) {
+        sendJson(res, 400, { error: 'data object is required' });
+        return;
+      }
+      const modelId = body?.model || body?.modelId || '';
+      let baseRobot = null;
+      if (modelId) {
+        const ctx = await getModelContext(modelId);
+        if (ctx) baseRobot = await loadRobotForContext(ctx);
+      } else {
+        const ctx = await getModelContext('');
+        if (ctx) baseRobot = await loadRobotForContext(ctx);
+      }
+      const validation = validateStudioRobot(body.data, baseRobot?.actuatorCatalog);
+      if (!validation.valid) {
+        sendJson(res, 400, { ok: false, error: validation.errors.join('; '), validation });
+        return;
+      }
+      try {
+        const robot = importStudioRobot(body.data, baseRobot);
+        sendJson(res, 200, { ok: true, robot, validation });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err?.message || 'studio robot.json import failed', validation });
+      }
+      return;
+    }
+
+    // 4c4. API: live geometry verification (static BVH + optional kinematic sweep)
+    if (pathname === '/api/verify/run' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      const modelId = body?.model || body?.modelId || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const robot = await loadRobotForContext(ctx);
+      const verifyParts = await loadStlVerifyParts(ctx.snap, robot);
+      const opts = {
+        ...(Number.isFinite(body?.clearanceWarnMm) ? { clearanceWarnMm: body.clearanceWarnMm } : {}),
+        ...(Array.isArray(body?.ignorePairs) ? { ignorePairs: body.ignorePairs } : {}),
+      };
+      const staticRes = verifyStaticCollisions(verifyParts, opts);
+      let findings = [...staticRes.findings];
+      let checkedPairs = staticRes.checkedPairs;
+      let minClearanceMm = staticRes.minClearanceMm;
+      let poseCount = 0;
+      let totalPairs = (ctx.snap.parts.length * (ctx.snap.parts.length - 1)) / 2;
+      const loadedIds = new Set(verifyParts.map((p) => p.id));
+      const unloaded = ctx.snap.parts.filter((p) => !loadedIds.has(p.id)).map((p) => p.file);
+      const notChecked = unloaded.length > 0 ? [`no readable STL mesh of ${nameList(unloaded)}`] : [];
+      const wantsPoses = Array.isArray(body?.poses) && body.poses.length > 0;
+      if (wantsPoses) {
+        totalPairs *= 1 + body.poses.length;
+        if (!robot) notChecked.push(`the poses: ${ctx.robotError || 'the model has no robot kinematics'}`);
+        const missing = missingLinkParts(robot, ctx.snap);
+        if (missing.length > 0) notChecked.push(`parts of the robot file that are not in the model: ${nameList(missing)}`);
+      }
+      const inputErrors = robotInputErrors(robot, wantsPoses ? body.poses : []);
+
+      if (wantsPoses && robot) {
+        const sweepRes = verifyKinematicSweep(verifyParts, robot, computeMeshTransforms, body.poses, opts);
+        findings = findings.concat(sweepRes.findings);
+        checkedPairs += sweepRes.checkedPairs;
+        poseCount = sweepRes.poseCount;
+        if (sweepRes.minClearanceMm < minClearanceMm) minClearanceMm = sweepRes.minClearanceMm;
+      }
+
+      const summary = {
+        fail: findings.filter((f) => f.severity === 'fail').length,
+        warn: findings.filter((f) => f.severity === 'warn').length,
+        checkedPairs,
+        totalPairs,
+        ignoredPairs: staticRes.ignoredPairs * (1 + poseCount),
+        poseCount,
+        partCount: verifyParts.length,
+        totalParts: ctx.snap.parts.length,
+        complete: notChecked.length === 0 && inputErrors.length === 0,
+        minClearanceMm: Number.isFinite(minClearanceMm) ? minClearanceMm : null,
+      };
+      sendJson(res, 200, {
+        modelId: ctx.snap.modelId,
+        mode: body?.mode || (poseCount > 0 ? 'sweep' : 'static'),
+        findings,
+        summary,
+        notChecked,
+        inputErrors,
+      });
+      return;
+    }
+
+    // 4c5. API: multi-process robotics DFM + ISO bore checks
+    if (pathname === '/api/dfm' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const processParam = url.searchParams.get('process') || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const defaultProc = ctx.projectConfig?.dfm?.defaultProcess || 'fdm';
+      const reports = [];
+      let totalFail = 0;
+      let totalWarn = 0;
+      let passedCount = 0;
+      const boreMatches = [];
+
+      for (const part of ctx.snap.parts) {
+        let tris = null;
+        let bvh = null;
+        if (part.format === 'stl') {
+          try {
+            const buf = await fsp.readFile(part.absPath);
+            const parsed = parseGeomStlTriangles(buf);
+            if (parsed.count > 0) {
+              tris = parsed.triangles;
+              bvh = buildTriangleBvh(tris);
+            }
+          } catch {}
+        }
+        const proc = normalizeDfmProcess(processParam || part.process || defaultProc);
+        if (!proc) {
+          passedCount++;
+          reports.push({
+            part: part.name,
+            process: part.process || 'cots',
+            passed: true,
+            findings: [],
+            summary: { ok: 1, warn: 0, fail: 0 },
+          });
+          continue;
+        }
+        const cylinders = Array.isArray(part.stepMeta?.cylinders) ? part.stepMeta.cylinders : [];
+        const report = runRoboticsDfm(
+          { name: part.name, process: proc, cylinders },
+          bvh,
+          tris,
+          {
+            process: proc,
+            cylinders,
+            printerBedMm: ctx.projectConfig?.dfm?.printerBedMm,
+            cncToolRadiusMm: ctx.projectConfig?.dfm?.cncToolRadiusMm,
+          },
+        );
+        if (!tris) {
+          report.passed = false;
+          report.summary.warn++;
+          report.findings.push({
+            id: `dfm:mesh:unchecked:${part.name}`,
+            severity: 'warn',
+            kind: 'dfm_unchecked',
+            parts: [part.name],
+            message: `${part.file}: no readable STL mesh, so walls, overhangs and size were not checked`,
+          });
+        }
+        if (report.passed) passedCount++;
+        totalFail += report.summary.fail;
+        totalWarn += report.summary.warn;
+        if (cylinders.length > 0) {
+          const iso = checkIsoBores(cylinders);
+          for (const m of iso.matches) boreMatches.push({ part: part.name, ...m });
+        }
+        reports.push(report);
+      }
+
+      sendJson(res, 200, {
+        modelId: ctx.snap.modelId,
+        process: processParam ? normalizeDfmProcess(processParam) : null,
+        parts: reports,
+        boreMatches,
+        summary: {
+          partCount: reports.length,
+          passedCount,
+          failCount: totalFail,
+          warnCount: totalWarn,
+          boreMatchCount: boreMatches.length,
+        },
+      });
+      return;
+    }
+
+    // 4c6. API: 3D wire harnesses & wire schedule
+    if (pathname === '/api/harness' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const spec = await readHarnessSpec(ctx.modelDir, OPTS.root, {
+        harnessFile: ctx.projectConfig?.harnesses?.file,
+      });
+      if (!spec.available) {
+        sendJson(res, 200, { ...spec, evaluation: null, schedule: null });
+        return;
+      }
+      const robot = await loadRobotForContext(ctx);
+      const fkFn = robot ? (r, p) => computeForwardKinematics(r, p).links : null;
+      const evaluation = evaluateHarnessClearance(spec, robot, {}, await loadStlVerifyParts(ctx.snap, robot));
+      const schedule = generateWireSchedule(spec, robot, fkFn, [{}]);
+      sendJson(res, 200, { ...spec, evaluation, schedule });
+      return;
+    }
+
+    if (pathname === '/api/harness/evaluate' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      const modelId = body?.model || body?.modelId || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const spec = await readHarnessSpec(ctx.modelDir, OPTS.root, {
+        harnessFile: ctx.projectConfig?.harnesses?.file,
+      });
+      if (!spec.available) {
+        sendJson(res, 200, { ...spec, evaluation: null, schedule: null });
+        return;
+      }
+      const robot = await loadRobotForContext(ctx);
+      const fkFn = robot ? (r, p) => computeForwardKinematics(r, p).links : null;
+      const pose = body?.pose && typeof body.pose === 'object' ? body.pose : {};
+      const poses = Array.isArray(body?.poses) && body.poses.length > 0 ? body.poses : [pose];
+      const evaluation = evaluateHarnessClearance(spec, robot, pose, await loadStlVerifyParts(ctx.snap, robot));
+      const schedule = generateWireSchedule(spec, robot, fkFn, poses);
+      sendJson(res, 200, { ...spec, evaluation, schedule });
+      return;
+    }
+
+    // 4c7. API: ECAD-MCAD verification
+    if (pathname === '/api/ecad' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId);
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const ecad = await readEcadSpec(ctx.modelDir, OPTS.root, {
+        ecadFile: ctx.projectConfig?.ecad?.file,
+      });
+      if (!ecad) {
+        sendJson(res, 200, { available: false, path: null, format: null, spec: null, verification: null });
+        return;
+      }
+      const verification = verifyEcadForContext(ctx, ecad, await loadStlVerifyParts(ctx.snap));
+      sendJson(res, 200, {
+        available: true,
+        path: ecad.path,
+        fileName: ecad.fileName,
+        format: ecad.format,
+        spec: ecad.spec,
+        verification,
+      });
+      return;
+    }
+
+    // 4c8. API: verification gates (G1-G7)
+    if (pathname === '/api/gates' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      // Rescan: without an open viewer nothing keeps the cached snapshot up to date.
+      const ctx = await getModelContext(modelId, { rescan: true });
+      const state = ctx ? await loadGateState(OPTS.root, ctx.snap.modelId) : null;
+      const newestSourceMtimeMs = ctx?.snap?.parts?.reduce((m, p) => Math.max(m, p.mtimeMs || 0), 0) || 0;
+      const fingerprint = state ? computeSourceFingerprint(await gateSources(ctx, await loadRobotForContext(ctx))) : null;
+      const fresh = Boolean(
+        state &&
+        Array.isArray(state.gates) &&
+        state.gates.every((g) => g && (!g.lastRunAt || g.fingerprint === fingerprint)),
+      );
+      sendJson(res, 200, {
+        available: Boolean(state),
+        modelId: ctx?.snap?.modelId || null,
+        fresh,
+        newestSourceMtimeMs: newestSourceMtimeMs || null,
+        state,
+      });
+      return;
+    }
+
+    if (pathname === '/api/gates/report' && req.method === 'GET') {
+      const modelId = url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId);
+      const state = ctx ? await loadGateState(OPTS.root, ctx.snap.modelId) : null;
+      if (!state) { sendJson(res, 404, { error: 'No gate report available yet — run gates first' }); return; }
+      const md = renderGatesReportMarkdown(state, { model: ctx?.snap?.modelId || modelId || 'unknown' });
+      res.writeHead(200, {
+        'Content-Type': 'text/markdown; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Content-Disposition': 'attachment; filename="REPORT.md"',
+      });
+      res.end(md);
+      return;
+    }
+
+    if (pathname === '/api/gates/run' && req.method === 'POST') {
+      let body;
+      try { body = await readBodyJson(req); }
+      catch { sendJson(res, 400, { error: 'Invalid JSON body' }); return; }
+      const modelId = body?.model || body?.modelId || url.searchParams.get('model') || url.searchParams.get('id') || '';
+      const ctx = await getModelContext(modelId, { rescan: true });
+      if (!ctx) { sendJson(res, 404, { error: 'Model not found' }); return; }
+      const prior = await loadGateState(OPTS.root, ctx.snap.modelId);
+      const robot = await loadRobotForContext(ctx);
+      const { gitHead, sources, harness, ecad } = await gateSources(ctx, robot);
+      const newestSourceMtimeMs = sources.reduce((m, s) => Math.max(m, s.mtimeMs || 0), 0);
+
+      const requestedGates = Array.isArray(body?.gates) && body.gates.length > 0
+        ? new Set(body.gates.map((g) => String(g).toUpperCase()))
+        : null;
+      const shouldRun = (gid) => !requestedGates || requestedGates.has(gid);
+
+      const poses = Array.isArray(body?.poses) ? body.poses.filter((p) => p && typeof p === 'object') : [];
+      const verifyParts = ['G1', 'G2', 'G3', 'G4', 'G6'].some(shouldRun)
+        ? await loadStlVerifyParts(ctx.snap, robot)
+        : [];
+      const loadedIds = new Set(verifyParts.map((p) => p.id));
+      const unloaded = ctx.snap.parts.filter((p) => !loadedIds.has(p.id));
+      const unloadedReason = unloaded.length > 0 ? [`no readable STL mesh of ${nameList(unloaded.map((p) => p.file))}`] : [];
+      const partCount = ctx.snap.parts.length;
+      const gateInputs = {
+        modelId: ctx.snap.modelId,
+        gitHead,
+        sources,
+        newestSourceMtimeMs,
+        rootDir: OPTS.root,
+      };
+
+      // G1: Geometry & manifold / watertightness
+      if (shouldRun('G1')) {
+        const parts = verifyParts.map((p) => {
+          const { openEdges, degenerateTriangles, volumeMm3 } = analyzeMeshClosure(p.triangles);
+          return {
+            name: p.name,
+            openEdges,
+            degenerateTriangles,
+            ...(p.stepMeta?.watertight === false ? { watertight: false } : {}),
+            ...(openEdges === 0 ? { volumeMm3 } : {}), // an open surface has no volume
+          };
+        });
+        for (const p of unloaded) {
+          if (p.format === 'stl') parts.push({ name: p.name, validMesh: false });
+          else if (p.stepMeta?.watertight === false) parts.push({ name: p.name, watertight: false });
+        }
+        gateInputs.g1 = {
+          parts,
+          coverage: `${verifyParts.length} of ${partCount} parts checked`,
+          incomplete: unloadedReason,
+          ...(verifyParts.length === 0 ? { notRun: 'the model has no STL mesh to check', inputRemoved: true } : {}),
+        };
+      }
+
+      // G2: Static interference & clearances
+      if (shouldRun('G2')) {
+        const sRes = verifyStaticCollisions(verifyParts);
+        gateInputs.g2 = {
+          overlaps: sRes.findings.filter((f) => f.severity === 'fail'),
+          warnings: sRes.findings.filter((f) => f.severity === 'warn').map((f) => f.message),
+          coverage: `${sRes.checkedPairs} of ${(partCount * (partCount - 1)) / 2} part pairs compared`,
+          incomplete: unloadedReason,
+          ...(Number.isFinite(sRes.minClearanceMm) ? { minClearanceMm: sRes.minClearanceMm } : {}),
+          ...(sRes.checkedPairs === 0 ? { notRun: 'there are not two STL meshes to compare', inputRemoved: unloaded.length === 0 } : {}),
+        };
+      }
+
+      // G3: Kinematic sweep & harness/cable checks
+      if (shouldRun('G3')) {
+        const sweepCollisions = [];
+        const cableClashes = [];
+        const bendRadiusViolations = [];
+        const fillViolations = [];
+        const stretchViolations = [];
+        const harnessErrors = [...(harness.errors || []), ...(ctx.robotError ? [ctx.robotError] : [])];
+        const warnings = [...(robot?.inputWarnings || [])];
+        const incomplete = [...unloadedReason];
+        const coverage = [];
+        let notRun = null;
+        if (robot) {
+          if (!verifyParts.some((p) => p.link)) notRun = 'no STL part belongs to a robot link';
+          else if (poses.length === 0) notRun = 'the request has no poses to sweep';
+          else {
+            const sw = verifyKinematicSweep(verifyParts, robot, computeMeshTransforms, poses);
+            for (const f of sw.findings) {
+              if (f.severity === 'fail') sweepCollisions.push(f.message);
+            }
+            coverage.push(`${sw.checkedPairs} of ${(poses.length * partCount * (partCount - 1)) / 2} part pairs in ${poses.length} pose(s)`);
+            const missing = missingLinkParts(robot, ctx.snap);
+            if (missing.length > 0) incomplete.push(`parts of the robot file that are not in the model: ${nameList(missing)}`);
+            const still = verifyParts.filter((p) => !p.link).map((p) => p.name);
+            if (still.length > 0) warnings.push(`${still.length} part(s) belong to no robot link and stood still in the sweep: ${nameList(still)}`);
+          }
+        } else if (!harness.available) {
+          notRun = 'the model has no robot kinematics and no harness file';
+        }
+        if (harness.available) {
+          const allPoses = [{}, ...poses];
+          const unmeasured = new Set();
+          let cables = 0;
+          for (const pose of allPoses) {
+            const { findings, runs } = evaluateHarnessClearance(harness, robot, pose, verifyParts);
+            cables = runs.length;
+            for (const r of runs) if (!r.clearanceChecked) unmeasured.add(r.name);
+            for (const f of findings) {
+              const list = f.kind === 'harness_bend' ? bendRadiusViolations
+                : f.kind === 'harness_fill' ? fillViolations
+                  : f.kind === 'harness_stretch' ? stretchViolations
+                    : f.severity !== 'fail' ? warnings
+                      : f.kind === 'harness_clearance' ? cableClashes : harnessErrors;
+              if (!list.includes(f.message)) list.push(f.message);
+            }
+          }
+          coverage.push(`clearance of ${cables - unmeasured.size} of ${cables} cables in ${allPoses.length} pose(s)`);
+          if (unmeasured.size > 0) {
+            incomplete.push(`clearance of cable(s) ${nameList([...unmeasured])}: ${verifyParts.length === 0 ? 'no STL mesh' : 'too short to measure between its connectors'}`);
+          }
+        }
+        gateInputs.g3 = {
+          inputErrors: robotInputErrors(robot, poses),
+          coverage: coverage.join(', '),
+          incomplete,
+          sweepCollisions, cableClashes, bendRadiusViolations, fillViolations, stretchViolations, harnessErrors, warnings,
+          ...(notRun ? { notRun, inputRemoved: !robot && !harness.available } : {}),
+        };
+      }
+
+      // G4: ECAD-MCAD & ISO fastener/bearing fit
+      if (shouldRun('G4')) {
+        const ecadRes = ecad && !ecad.error ? verifyEcadForContext(ctx, ecad, verifyParts) : null;
+        const holeCount = ecadRes?.holeChecks?.length || 0;
+        const fitFailures = ecad?.error ? [`ECAD file: ${ecad.error}`] : [];
+        let boreCount = 0;
+        let allBores = 0;
+        let partsWithBoreData = 0;
+        for (const p of ctx.snap.parts) {
+          const cyls = p.stepMeta?.cylinders;
+          if (Array.isArray(cyls)) partsWithBoreData++;
+          if (!Array.isArray(cyls) || cyls.length === 0) continue;
+          const iso = checkIsoBores(cyls);
+          boreCount += iso.matches.length;
+          allBores += cyls.filter((c) => c?.isInternal !== false).length;
+          for (const f of iso.findings) {
+            if (f.severity === 'fail') fitFailures.push(f.message);
+          }
+        }
+        gateInputs.g4 = {
+          ...(ecadRes ? { ecad: ecadRes } : {}),
+          fitFailures,
+          coverage: [
+            ...(ecadRes ? [
+              `${ecadRes.coverage.holesChecked} of ${ecadRes.coverage.holesTotal} board holes`,
+              `${ecadRes.coverage.volumesChecked} of ${ecadRes.coverage.volumesTotal} board volumes`,
+            ] : []),
+            `${boreCount} of ${allBores} bores have a standard size, bore data for ${partsWithBoreData} of ${partCount} parts`,
+          ].join(', '),
+          incomplete: [
+            ...(ecadRes?.notChecked || []),
+            ...(ecadRes?.coverage.volumesChecked > 0 ? unloadedReason : []),
+          ],
+          truthSource: body?.truthSource || ctx.projectConfig?.verify?.truthTable || (ecadRes ? ecad.fileName : 'iso-table'),
+          warnings: [
+            ...(holeCount === 0 ? ['No board mounting holes were checked'] : []),
+            ...(boreCount === 0 ? ['No standard bores were recognised or checked'] : []),
+            ...(partsWithBoreData > 0 && partsWithBoreData < partCount ? [`The bores of ${partCount - partsWithBoreData} of ${partCount} parts were not checked: no STEP data`] : []),
+          ],
+          ...(holeCount + boreCount === 0 ? {
+            notRun: 'no board mounting holes and no standard bores to check',
+            inputRemoved: !ecadRes?.notChecked.length,
+          } : {}),
+        };
+      }
+
+      // G5: Mass, CoM stability & actuator torque
+      if (shouldRun('G5')) {
+        if (robot) {
+          // Worst case over home and every requested pose
+          const allPoses = [{}, ...poses];
+          const margins = allPoses.map((p) => computeCenterOfMassAndStability(robot, p)).map((s) => s.tipMarginMm).filter(Number.isFinite);
+          const { totalMassKg, linksWithoutMass } = computeCenterOfMassAndStability(robot, {});
+          const worst = new Map();
+          for (const p of allPoses) {
+            for (const j of Object.values(computeGravityTorques(robot, p).joints || {})) {
+              if (j.status === 'skipped') continue; // fixed, or driven by another joint
+              if (!(worst.get(j.id)?.requiredTorqueNm >= j.absRequired)) {
+                worst.set(j.id, {
+                  id: j.id,
+                  name: j.name,
+                  requiredTorqueNm: j.absRequired,
+                  continuousLimitNm: j.continuousLimit,
+                  peakLimitNm: j.peakLimit,
+                });
+              }
+            }
+          }
+          gateInputs.g5 = {
+            ...(margins.length > 0 ? { tipMarginMm: Math.min(...margins) } : {}),
+            joints: [...worst.values()],
+            fixedBase: robot.fixedBase === true,
+            inputErrors: robotInputErrors(robot, poses),
+            coverage: `${[...worst.values()].filter((j) => j.continuousLimitNm || j.peakLimitNm).length} of ${worst.size} joints checked in ${allPoses.length} pose(s)`,
+            incomplete: [
+              ...(margins.length === 0 && !robot.fixedBase ? ['tip stability: the robot has no support polygon (set "fixedBase": true if it is bolted down)'] : []),
+              ...(linksWithoutMass.length > 0 ? [`link(s) ${nameList(linksWithoutMass)} have parts but no mass, so the loads are too low`] : []),
+            ],
+            warnings: [
+              ...(robot.inputWarnings || []),
+              ...(poses.length === 0 ? ['Checked at the home pose only: the request has no poses'] : []),
+              ...(robot.actuatorCatalogError ? [robot.actuatorCatalogError] : []),
+            ],
+            ...(totalMassKg > 0 ? {} : { notRun: 'the robot has no mass' }),
+          };
+        } else {
+          gateInputs.g5 = ctx.robotError
+            ? { pass: false, message: ctx.robotError }
+            : { notRun: 'the model has no robot kinematics', inputRemoved: true };
+        }
+      }
+
+      // G6: BOM↔CAD parity & multi-process DFM
+      if (shouldRun('G6')) {
+        const missingCadParts = [];
+        const dimensionDrifts = [];
+        const criticalDfmFailures = [];
+        const warnings = [];
+        const incomplete = [];
+        const coverage = [];
+        // Read again with the parts, so that BOM dimensions are also compared with facts.json
+        const bom = await readHardwareBom(ctx.entry, OPTS.root, { cadParts: ctx.snap.parts });
+        if (bom?.revision === 'error') missingCadParts.push(bom.warning);
+        if (bom?.lines?.length) {
+          for (const m of bom.parity.missingFromCad) missingCadParts.push(`${m.part} (from ${m.item})`);
+          for (const d of bom.parity.drift) dimensionDrifts.push(d.message);
+          const linked = bom.lines.filter((l) => l.parts?.length > 0).length;
+          coverage.push(`${linked} of ${bom.lines.length} BOM lines name a CAD part`);
+          if (linked === 0) incomplete.push('no BOM line names a CAD part');
+          const extra = bom.parity.missingFromBom;
+          if (extra.length > 0) warnings.push(`${extra.length} of ${partCount} CAD part(s) are in no BOM line: ${nameList(extra)}`);
+        } else {
+          warnings.push('BOM parity was not checked: no BOM lines');
+        }
+        let dfmCount = 0;
+        const processOf = (p) => normalizeDfmProcess(p.process || ctx.projectConfig?.dfm?.defaultProcess || 'fdm');
+        const made = ctx.snap.parts.filter(processOf); // not bought parts, boards and cables
+        const noMesh = made.filter((p) => !loadedIds.has(p.id)).map((p) => p.file);
+        if (noMesh.length > 0) incomplete.push(`no readable STL mesh of ${nameList(noMesh)}`);
+        for (const vp of verifyParts) {
+          const proc = processOf(vp);
+          if (!proc) continue;
+          dfmCount++;
+          const dfm = runRoboticsDfm(
+            { name: vp.name, process: proc, cylinders: vp.stepMeta?.cylinders || [] },
+            vp.bvh,
+            vp.triangles,
+            {
+              process: proc,
+              printerBedMm: ctx.projectConfig?.dfm?.printerBedMm,
+              cncToolRadiusMm: ctx.projectConfig?.dfm?.cncToolRadiusMm,
+            },
+          );
+          for (const f of dfm.findings) {
+            if (f.severity === 'fail') criticalDfmFailures.push(f.message);
+          }
+        }
+        coverage.push(`${dfmCount} of ${made.length} made parts checked for DFM`);
+        let sheetCount = 0;
+        for (const { part, payload } of await sheetVerdicts(ctx)) {
+          if (!payload.sheet && processOf(part) !== 'sheet') continue;
+          for (const f of payload.findings) {
+            if (f.severity === 'fail') criticalDfmFailures.push(`${part.name}: ${f.message}`);
+            else if (f.severity === 'warn') warnings.push(`${part.name}: ${f.message}`);
+          }
+          if (payload.status === 'skipped') incomplete.push(`sheet rules of ${part.name}: ${payload.reason}`);
+          else sheetCount++;
+        }
+        if (sheetCount > 0) coverage.push(`${sheetCount} flat pattern${sheetCount === 1 ? '' : 's'} checked against the shop rules`);
+        gateInputs.g6 = {
+          missingCadParts, dimensionDrifts, criticalDfmFailures, warnings, coverage: coverage.join(', '), incomplete,
+          ...(!bom?.lines?.length && dfmCount === 0 ? { notRun: 'no BOM lines and no STL part to check', inputRemoved: true } : {}),
+        };
+      }
+
+      // G7: Visual evidence captures
+      if (shouldRun('G7')) {
+        gateInputs.g7 = { rootDir: OPTS.root, newestSourceMtimeMs };
+      }
+
+      const result = evaluateGates(gateInputs, prior);
+      await saveGateState(OPTS.root, result);
+      const reportMarkdown = renderGatesReportMarkdown(result, {
+        title: `${ctx.snap.label} — Gates Report`,
+      });
+      sendJson(res, 200, { result, exitCode: result.exitCode, reportMarkdown });
       return;
     }
 
@@ -1830,12 +3337,35 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    // 5b. API: export one or more selected parts as STL or 3MF ready for 3D printing!
+    // 5b. API: export model or selected parts as STEP, STL, or 3MF
     if (pathname === '/api/export' && req.method === 'GET') {
       const modelId = url.searchParams.get('model') || '';
       const format = (url.searchParams.get('format') || 'stl').toLowerCase();
       const oriented = url.searchParams.get('oriented') !== '0';
       const rawParts = (url.searchParams.get('parts') || '').split(',').map(s => s.trim()).filter(Boolean);
+
+      if (format === 'step' || format === 'stp') {
+        const entry = await resolveModelById(modelId);
+        if (!entry) { sendJson(res, 404, { error: 'Model not found' }); return; }
+        let snap = modelSnapshots.get(entry.id);
+        if (!snap) snap = await scanModel(entry);
+        const stepFile = await findStepSourceForModel(entry, snap, rawParts);
+        if (!stepFile || !fs.existsSync(stepFile)) {
+          sendJson(res, 404, { error: 'No STEP source file found for this model' });
+          return;
+        }
+        const buf = await fsp.readFile(stepFile);
+        const fileName = path.basename(stepFile).replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.writeHead(200, {
+          'Content-Type': 'application/step',
+          'Content-Disposition': `attachment; filename="${fileName}"`,
+          'Content-Length': buf.length,
+          'Cache-Control': 'no-store',
+        });
+        res.end(buf);
+        return;
+      }
+
       if (rawParts.length === 0) { sendJson(res, 400, { error: 'No parts selected' }); return; }
       let snap = modelSnapshots.get(modelId);
       if (!snap) {
@@ -1923,11 +3453,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(404); res.end('Part not found'); return;
       }
       try {
-        const { stdout } = await execFileAsync('git', ['show', `HEAD:${part.repoRelPath}`], {
-          cwd: snap.repoRoot,
-          encoding: 'buffer',
-          maxBuffer: 64 * 1024 * 1024,
-        });
+        const { stdout } = await readGit(snap.repoRoot, ['cat-file', 'blob', `HEAD:${part.repoRelPath}`], { encoding: 'buffer' });
         const ext = path.extname(part.file).toLowerCase();
         res.writeHead(200, {
           'Content-Type': MIME[ext] || 'application/octet-stream',
@@ -1967,7 +3493,7 @@ const server = http.createServer(async (req, res) => {
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
-      res.write(`event: connected\ndata: ${JSON.stringify({ modelId: entry.id, revision: snap.revision, time: Date.now(), bom: snap.bom, kinematics: snap.kinematics, parts: snap.parts.map(stripAbs), groups: snap.groups })}\n\n`);
+      res.write(`event: connected\ndata: ${JSON.stringify({ project: PROJECT_ID, modelId: entry.id, revision: snap.revision, time: Date.now(), bom: snap.bom, kinematics: snap.kinematics, parts: snap.parts.map(stripAbs), groups: snap.groups })}\n\n`);
       res.write(`event: build_status\ndata: ${JSON.stringify(buildRunner.getStatus())}\n\n`);
 
       sseClients.set(clientId, {
@@ -2009,8 +3535,9 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(OPTS.port, OPTS.host, async () => {
+  const actualPort = server.address()?.port ?? OPTS.port;
   const models = await discoverModels(OPTS.root);
-  console.log(`\n  CAD IDE running at http://${OPTS.host}:${OPTS.port}`);
+  console.log(`\n  CAD IDE running at http://${OPTS.host}:${actualPort}`);
   console.log(`  PID            : ${process.pid}`);
   console.log(`  Workspace root : ${OPTS.root}`);
   console.log(`  Models found   : ${models.length} (default: ${models[0]?.label || 'none'})\n`);
@@ -2019,6 +3546,10 @@ server.listen(OPTS.port, OPTS.host, async () => {
 function shutdown(sig) {
   console.log(`[cad-ide] received ${sig}, shutting down cleanly...`);
   buildRunner.dispose();
+  b123d.dispose();
+  sheets.dispose();
+  designService.dispose();
+  if (ownStepDir) fs.rmSync(ownStepDir, { recursive: true, force: true });
   for (const watcherEntry of Array.from(modelWatchers.values())) {
     watcherEntry.dispose();
   }

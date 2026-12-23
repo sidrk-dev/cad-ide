@@ -319,3 +319,11 @@ test('GET /api/insertion serves parsed R8 data and returns empty result for non-
     await once(child, 'exit');
   }
 });
+
+test('exploding by group moves the parts apart when the model has a single group', () => {
+  const part = (name, x) => ({ meta: { name, group: 'Parts' }, center: [x, 0, 0] });
+  const parts = [part('left', -10), part('right', 10)];
+  const { assemblyCenter, byGroup } = computeGroupCentroids(parts);
+  const ctx = { mode: 'group', factor: 1, assemblyCenter, groupCentroids: byGroup };
+  assert.deepEqual(parts.map((p) => computeExplodeOffset(p, ctx)[0]), [-9, 9]);
+});

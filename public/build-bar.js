@@ -1,4 +1,5 @@
 // Live Build Status Pill & Quick-Rebuild Drawer (Phase 5)
+import { projectFetch } from './project-store.js';
 
 const MAX_REBUILD_PARTS = 30;
 
@@ -119,7 +120,7 @@ export function computeButtonStates(status, selectedParts = []) {
   const count = Array.isArray(selectedParts) ? selectedParts.length : 0;
 
   if (!triggerEnabled) {
-    const reason = 'Build trigger disabled (requires loopback host and R8/build.sh)';
+    const reason = 'Build trigger disabled (requires loopback host and R8/build.sh or a build.command in cad-ide.json)';
     return {
       rebuildSelected: { disabled: true, title: reason },
       meshOnly: { disabled: true, title: reason },
@@ -482,7 +483,7 @@ export function createBuildBar(api) {
     }
 
     try {
-      const resp = await fetch('/api/build', {
+      const resp = await projectFetch('/api/build', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -506,7 +507,7 @@ export function createBuildBar(api) {
       return;
     }
     try {
-      const resp = await fetch('/api/build/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      const resp = await projectFetch('/api/build/cancel', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         api.showToast(`cancel error: ${data.error || resp.statusText}`);

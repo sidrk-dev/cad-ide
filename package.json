@@ -8,7 +8,8 @@
     "node": ">=18.17.0"
   },
   "bin": {
-    "cad-ide": "./bin/cad-ide.mjs"
+    "cad-ide": "./bin/cad-ide.mjs",
+    "cad-ide-mcp": "./bin/cad-ide-mcp.mjs"
   },
   "scripts": {
     "start": "node bin/cad-ide.mjs start",
@@ -16,13 +17,17 @@
     "stop": "node bin/cad-ide.mjs stop",
     "restart": "node bin/cad-ide.mjs restart",
     "status": "node bin/cad-ide.mjs status",
-    "logs": "node bin/cad-ide.mjs logs"
+    "logs": "node bin/cad-ide.mjs logs",
+    "test": "node --test test/*.test.mjs test/*.test.js"
   },
   "files": [
     "bin/",
     "public/",
     "lib/",
     "docs/sketches-for-agents.md",
+    "docs/design-review-for-agents.md",
+    "docs/examples/",
+    "skills/",
     "server.mjs",
     "README.md",
     "LICENSE"
